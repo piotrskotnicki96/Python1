@@ -1,0 +1,78 @@
+"""Patch for matcher.py (Vanguard feedback 24/11/2026). Run once next to matcher.py:
+
+    python patch_vanguard_feedback.py            (patches matcher.py in this folder; makes matcher.py.bak first)
+
+Changes:
+  1. name_format.abbrev_dots - Inc / Corp / Co / Ltd get a dot in every final name ("Co. Ltd." -> "Co., Ltd.");
+     automatic for Vanguard, off for other clients (set the list in the client profile to use it elsewhere).
+  2. Vanguard default replacement: whole word "Cert" -> "Certificate".
+  3. Bloomberg: LONG_COMP_NAME is chosen as the name column (an ISSUER / ISSUER NAME column won by alias order before).
+Safe to run twice (already patched = nothing to do). Nothing else in matcher.py is touched.
+"""
+import shutil
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1] if len(sys.argv) > 1 else "matcher.py")
+src = path.read_text(encoding="utf-8")
+if "def add_abbrev_dots" in src:
+    print("matcher.py is already patched - nothing to do")
+    sys.exit(0)
+
+EDITS = []
+
+# 1) default setting
+EDITS.append(('        "replacements": [],\n        "keep_upper"',
+ '        "replacements": [],\n'
+ '        # abbreviations that get a dot when written without one: ["Inc","Corp","Co","Ltd"] -> "Inc." "Corp." "Co."\n'
+ '        # "Ltd." ("Co. Ltd." -> "Co., Ltd."). Applied to every final name. Automatic for Vanguard.\n'
+ '        "abbrev_dots": [],\n'
+ '        "keep_upper"'))
+
+# 2) Vanguard automatic defaults
+EDITS.append(('            nf["append_144a_for"] = []          # Vanguard does not add 144A to names\n',
+ '            nf["append_144a_for"] = []          # Vanguard does not add 144A to names\n'
+ '        if nf.get("abbrev_dots") == dn.get("abbrev_dots"):\n'
+ '            nf["abbrev_dots"] = ["Inc", "Corp", "Co", "Ltd"]     # Vanguard: Inc. Corp. Co., Ltd.\n'
+ '        if nf.get("replacements") == dn.get("replacements"):\n'
+ '            nf["replacements"] = [[r"\\bCert\\b\\.?", "Certificate"]]   # Vanguard: whole word, not the abbreviation\n'))
+
+# 3) dots after the client replacements
+EDITS.append(('    for pat, rep in nf.get("replacements", []) or []:\n        out = re.sub(pat, rep, out, flags=re.I)\n    return out\n',
+ '    for pat, rep in nf.get("replacements", []) or []:\n        out = re.sub(pat, rep, out, flags=re.I)\n    return add_abbrev_dots(out, nf.get("abbrev_dots"))\n'))
+
+# 4) the helper itself (before apply_name_style)
+EDITS.append(('def apply_name_style(name, kind, cfg):',
+ 'def add_abbrev_dots(name, words):\n'
+ '    """\'Acme Inc\' -> \'Acme Inc.\', \'Foo Co Ltd\' -> \'Foo Co., Ltd.\'. Whole words only (not \'Co-operative\', not\n'
+ '    \'Corporation\'), nothing is added where a dot already is."""\n'
+ '    if not words or not name:\n'
+ '        return name\n'
+ '    alt = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))\n'
+ '    out = re.sub(rf"(?<![\\w.-])({alt})(?![\\w.-])", lambda m: m.group(1) + ".", str(name), flags=re.I)\n'
+ '    if any(w.lower() == "co" for w in words) and any(w.lower() == "ltd" for w in words):\n'
+ '        out = re.sub(r"\\b(Co\\.)\\s+(Ltd\\.)", r"\\1, \\2", out, flags=re.I)   # \'Co. Ltd.\' -> \'Co., Ltd.\'\n'
+ '    return out\n\n\n'
+ 'def apply_name_style(name, kind, cfg):'))
+
+# 5) Bloomberg: LONG_COMP_NAME first
+EDITS.append(('            name_c, cpn_c = cols["name"][0], (cols["coupon"][0] if cols["coupon"] else None)\n',
+ '            # Bloomberg: LONG_COMP_NAME is THE name column (full issuer name in normal casing); an ISSUER / ISSUER NAME\n'
+ '            # column would otherwise win by alias order. A client\'s own name_columns setting is respected.\n'
+ '            name_c = cols["name"][0]\n'
+ '            if not sc.get("name_columns"):\n'
+ '                name_c = next((c for c in cols["name"] if _hdr(c) == "LONG_COMP_NAME"), name_c)\n'
+ '            cpn_c = cols["coupon"][0] if cols["coupon"] else None\n'))
+
+for old, new in EDITS:
+    if src.count(old) != 1:
+        print("STOP - this part of matcher.py is not as expected (found %d times), nothing changed:\n%s" % (src.count(old), old[:120]))
+        sys.exit(1)
+for old, new in EDITS:
+    src = src.replace(old, new, 1)
+
+import re
+src = re.sub(r'MATCHER_VERSION = "[^"]*"', 'MATCHER_VERSION = "2026-11-24 Vanguard feedback (dots, Cert, LONG_COMP_NAME)"', src, count=1)
+shutil.copy(path, str(path) + ".bak")
+path.write_text(src, encoding="utf-8")
+print("OK - matcher.py patched (backup: %s.bak)" % path.name)
