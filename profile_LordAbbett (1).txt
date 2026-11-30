@@ -38,7 +38,7 @@
       "map": [
         [
           "TIPS|INFLATION|INDEXED",
-          "U.S. Treasury Inflation Indexed Bonds"
+          "U.S. Treasury Inflation Indexed Note"
         ],
         [
           "\\bBILL\\b",
@@ -56,15 +56,195 @@
     },
     "replacements": [
       [
+        "^Fannie Mae or Freddie Mac\\b",
+        "Federal National Mortgage Assoc."
+      ],
+      [
+        "^Freddie Mac$",
+        "Federal Home Loan Mortgage Corp."
+      ],
+      [
+        "^Fannie Mae$",
+        "Federal National Mortgage Assoc."
+      ],
+      [
+        "^Saudi Government International Bonds?\\b",
+        "Kingdom of Saudi Arabia"
+      ],
+      [
+        "^(Republic of [A-Za-z ]+?) Government International Bonds?\\b",
+        "\\1"
+      ],
+      [
+        "\\s+Disc(?:ount)?(?:\\s+\\d{1,2})?(?:\\s+Commercial Paper)?(?=\\s|$)",
+        ""
+      ],
+      [
+        "\\s+PIK$",
+        ""
+      ],
+      [
+        "\\bHldgs\\b\\.?",
+        "Holdings"
+      ],
+      [
+        "\\s+/\\s+",
+        "/"
+      ],
+      [
+        "/OK\\b",
+        ""
+      ],
+      [
+        "\\s*/The\\b",
+        ""
+      ],
+      [
+        "\\bFannie Mae Pool\\b",
+        "Federal National Mortgage Assoc."
+      ],
+      [
+        "\\bGinnie Mae(?: Pool)?\\b",
+        "Government National Mortgage Assoc."
+      ],
+      [
+        "\\bJPMBB\\b",
+        "J.P. Morgan BB"
+      ],
+      [
+        "\\bFNMA\\b",
+        "Federal National Mortgage Assoc."
+      ],
+      [
+        "\\bGNMA\\b",
+        "Government National Mortgage Assoc."
+      ],
+      [
+        "\\bFreddie Mac (?:Non )?Gold Pool\\b",
+        "Federal Home Loan Mortgage Corp."
+      ],
+      [
+        "^(?:United States|US|U\\.S\\.)\\s+Treasury Note/Bond\\b",
+        "U.S. Treasury Note"
+      ],
+      [
+        "^Poland (?:Government )?International Bonds?\\b",
+        "Republic of Poland"
+      ],
+      [
+        "^Sri\\ Lanka (?:Government )?International Bonds?\\b",
+        "Republic of Sri Lanka"
+      ],
+      [
+        "^Turkey (?:Government )?International Bonds?\\b",
+        "Republic of Turkey"
+      ],
+      [
+        "^Philippine (?:Government )?International Bonds?\\b",
+        "Republic of Philippines"
+      ],
+      [
+        "^Mexico (?:Government )?International Bonds?\\b",
+        "United Mexican States"
+      ],
+      [
+        "^Colombia (?:Government )?International Bonds?\\b",
+        "Republic of Columbia"
+      ],
+      [
+        "^Panama (?:Government )?International Bonds?\\b",
+        "Republic of Panama"
+      ],
+      [
+        "^Peruvian (?:Government )?International Bonds?\\b",
+        "Republic of Peru"
+      ],
+      [
+        "^El\\ Salvador (?:Government )?International Bonds?\\b",
+        "Republic of El Salvador"
+      ],
+      [
+        "^Romanian (?:Government )?International Bonds?\\b",
+        "Romania"
+      ],
+      [
+        "^Venezuela (?:Government )?International Bonds?\\b",
+        "Republic of Venezuela"
+      ],
+      [
+        "^Jamaica (?:Government )?International Bonds?\\b",
+        "Government of Jamaica"
+      ],
+      [
+        "^Qatar (?:Government )?International Bonds?\\b",
+        "Government of Qatar"
+      ],
+      [
+        "^Argentine\\ Republic (?:Government )?International Bonds?\\b",
+        "Republic of Argentina"
+      ],
+      [
+        "^Ghana (?:Government )?International Bonds?\\b",
+        "Republic of Ghana"
+      ],
+      [
+        "^Senegal (?:Government )?International Bonds?\\b",
+        "Republic of Senegal"
+      ],
+      [
+        "^Ecuador (?:Government )?International Bonds?\\b",
+        "Republic of Ecuador"
+      ],
+      [
+        "^Nigeria (?:Government )?International Bonds?\\b",
+        "Republic of Nigeria"
+      ],
+      [
+        "^Bahamas (?:Government )?International Bonds?\\b",
+        "Republic of Bahamas"
+      ],
+      [
+        "^Bermuda (?:Government )?International Bonds?\\b",
+        "Republic of Bermuda"
+      ],
+      [
+        "^Uruguay (?:Government )?International Bonds?\\b",
+        "Republic of Uruguay"
+      ],
+      [
+        "^Brazilian (?:Government )?International Bonds?\\b",
+        "Republic of Brazil"
+      ],
+      [
+        "^Honduras (?:Government )?International Bonds?\\b",
+        "Republic of Honduras"
+      ],
+      [
+        "^Angolan (?:Government )?International Bonds?\\b",
+        "Republic of Angola"
+      ],
+      [
+        "^Dominican\\ Republic (?:Government )?International Bonds?\\b",
+        "Dominican Republic"
+      ],
+      [
+        "^Hungary (?:Government )?International Bonds?\\b",
+        "Hungary"
+      ],
+      [
+        "^Gabonese Republic\\b",
+        "Republic of Gabon"
+      ],
+      [
+        "^Argentina Bonar Bonds\\b",
+        "Republic of Argentina"
+      ],
+      [
         "^T/L\\s+(?!.*\\bTerm Loan\\b)(.*)$",
         "\\1 Term Loan"
       ],
       [
         "^T/L\\s+",
-        ""
-      ],
-      [
-        "\\s*/The\\b",
         ""
       ],
       [
@@ -84,17 +264,59 @@
         "S.A.R.L."
       ],
       [
-        "\\bCo\\b(?![.\\w])",
+        "\\bS\\.A\\.?(?![\\w.])",
+        "SA"
+      ],
+      [
+        "\\bB\\.\\s?V\\b\\.?|\\bB V\\b",
+        "BV"
+      ],
+      [
+        "\\bLimited\\b|\\bLtd\\b\\.?",
+        "Ltd."
+      ],
+      [
+        "\\bPlc\\b",
+        "PLC"
+      ],
+      [
+        "\\bL\\.L\\.C\\.?|\\bLLC\\b",
+        "LLC"
+      ],
+      [
+        "\\bL\\.P\\.?(?![\\w])",
+        "LP"
+      ],
+      [
+        "\\bIntl\\b\\.?",
+        "International"
+      ],
+      [
+        "\\bCompany\\b",
         "Co."
       ],
       [
-        ",?\\s+Inc\\b\\.?(?=\\s+Class\\s+\\w+$|\\s*$)",
+        "\\bCo\\b(?![.\\w-])",
+        "Co."
+      ],
+      [
+        ",?\\s+Incorporat(?:ed|ion)\\b",
         ", Inc."
       ],
       [
-        "\\s+Corp(?:oration|orate|ora)?\\b\\.?(?=\\s+Class\\s+\\w+$|\\s*$)",
+        ",?\\s+Inc\\b\\.?(?=\\s+Class\\s+\\w+$|\\s+(?:[\\w-]+\\s+){0,4}Term Loan\\b|\\s*$)",
+        ", Inc."
+      ],
+      [
+        "\\s+Corp(?:oration|orate|ora)?\\b\\.?(?=\\s+Class\\s+\\w+$|\\s+(?:[\\w-]+\\s+){0,4}Term Loan\\b|\\s*$)",
         " Corp."
       ]
+    ],
+    "class_dash_letters": [
+      "A",
+      "B",
+      "C",
+      "H"
     ]
   },
   "matching": {
@@ -104,6 +326,22 @@
     "abbrev_issuer": true,
     "soi_notes": true,
     "cross_fund_float": true,
-    "compare_frn_coupon": true
+    "compare_frn_coupon": true,
+    "green_methods": [
+      "coupon+date+issuer",
+      "issuer (different date)",
+      "issuer (perpetual)",
+      "issuer+coupon (TBA)"
+    ],
+    "issuer_min_score": 90,
+    "drop_tokens": [
+      "144A",
+      "REGS",
+      "CLASS",
+      "REG",
+      "TL",
+      "T",
+      "L"
+    ]
   }
 }

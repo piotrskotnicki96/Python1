@@ -1,0 +1,27 @@
+"""
+Fix (2026-11-30): '- O' / '- I' at the end of the Alteryx description is NOT always a share class.
+Run ONCE in the PS_Automation folder:  python patch_lordabbett_class.py
+Edits matcher.py in place (backup matcher.py.bak_class). Safe to run twice.
+
+name_format.class_dash_letters (profile): letters for which ' - X' means 'Class X' (Lord Abbett: A, B, C, H).
+'CLASS X' written out in the description always works. Not set = old behaviour (every letter).
+"""
+from pathlib import Path
+import shutil, sys
+
+p = Path(__file__).resolve().parent / "matcher.py"
+s = p.read_text(encoding="utf-8")
+if "class_dash_letters" in s:
+    print("matcher.py already patched (class_dash_letters) - nothing to do.")
+    sys.exit(0)
+A = "    cls = m.group(1).upper()\n"
+if s.count(A) != 1:
+    sys.exit("ERROR: anchor not found exactly once (add_class_from_alteryx) - nothing changed, send me the file.")
+ADD = ('    _dl = (cfg.get("name_format") or {}).get("class_dash_letters")\n'
+       '    if _dl is not None and not m.group(0).strip().upper().startswith("CLASS") \\\n'
+       '            and cls not in {str(x).upper() for x in _dl}:\n'
+       '        return name, ""      # \' - O\' / \' - I\': not a share class for this client\n')
+s = s.replace(A, A + ADD)
+shutil.copy2(p, p.with_name("matcher.py.bak_class"))
+p.write_text(s, encoding="utf-8")
+print("matcher.py patched: name_format.class_dash_letters. Backup: matcher.py.bak_class")
