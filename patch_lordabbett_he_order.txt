@@ -1,0 +1,50 @@
+"""
+Patch (2026-11-30, part 2): HE is searched AFTER the SOI PDF, not before it.
+Run ONCE in the PS_Automation folder, AFTER patch_lordabbett_he.py:
+    python patch_lordabbett_he_order.py
+Edits matcher.py in place (backup matcher.py.bak_heorder). Safe to run twice.
+
+Order now: mapping file -> SOI (this fund, CY/PY) -> HE by Primary Asset ID -> SOI of other funds -> Bloomberg -> PVAL -> rules.
+Profile option matching.he_position: "after_soi" (default) or "first" (old behaviour: HE before the SOI).
+"""
+from pathlib import Path
+import shutil, sys
+
+p = Path(__file__).resolve().parent / "matcher.py"
+s = p.read_text(encoding="utf-8")
+if "he_position" in s:
+    print("matcher.py already patched (he_position) - nothing to do.")
+    sys.exit(0)
+if "class HoldingsEditor" not in s:
+    sys.exit("ERROR: run patch_lordabbett_he.py first - nothing changed.")
+
+OLD = '''    he = cfg.get("_he")
+    if he is not None:
+        hit = he.lookup(row)
+        if hit:
+            return he_result(row, hit, cfg, book)
+
+'''
+FIRST = '''    he = cfg.get("_he")
+    if he is not None and (cfg.get("matching") or {}).get("he_position", "after_soi") == "first":
+        hit = he.lookup(row)
+        if hit:
+            return he_result(row, hit, cfg, book)
+
+'''
+ANCHOR = "    # --- same bond in the SOI of another fund ---\n"
+AFTER = '''    # --- HE (Holdings Editor) by Primary Asset ID, when the SOI of this fund did not give the name ---
+    he = cfg.get("_he")
+    if he is not None and (cfg.get("matching") or {}).get("he_position", "after_soi") != "first":
+        hit = he.lookup(row)
+        if hit:
+            return he_result(row, hit, cfg, book)
+
+'''
+for a in (OLD, ANCHOR):
+    if s.count(a) != 1:
+        sys.exit(f"ERROR: anchor not found exactly once: {a.strip()[:60]!r} - nothing changed, send me the file.")
+s = s.replace(OLD, FIRST).replace(ANCHOR, AFTER + ANCHOR)
+shutil.copy2(p, p.with_name("matcher.py.bak_heorder"))
+p.write_text(s, encoding="utf-8")
+print("matcher.py patched: HE now searched after the SOI (matching.he_position = after_soi). Backup: matcher.py.bak_heorder")
