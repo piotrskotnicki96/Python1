@@ -1,5 +1,5 @@
 """
-Lord Abbett SOI parser v1.0 - Schedule of Investments of Lord Abbett Global Funds I plc (annual / interim report,
+Lord Abbett SOI parser v1.1 - Schedule of Investments of Lord Abbett Global Funds I plc (annual / interim report,
 one PDF for all funds). Used ONLY for clients with "soi": {"layout": "lord_abbett"} in profile.json; every other
 client keeps soi_pdf_parser.py (this file is a copy of soi_pdf_parser v1.3 + Lord Abbett rules, changes here
 never touch other clients).
@@ -22,6 +22,7 @@ Lord Abbett specifics handled:
     - 'Total Investment in Securities (Cost: ...)' is not read as an equity
     - single-digit principal ('15/02/2030 3 2,961 0.00%') is the holding, not a footnote
     - 'Principal (000)' -> holdings x 1000
+    - v1.1: a line that is only '(Continued)' (wrapped section heading) is skipped, not glued to the next name
 
 Tested: FY 31/01/2026 annual report, 12 funds - 5,058 securities, To Review 0, sector subtotals 529/529 OK.
 
@@ -319,6 +320,8 @@ def parse_pdf(pdf_path, soi_titles=None, ignore_contains=None):
             for ln in lines:
                 if not ln:
                     continue
+                if re.fullmatch(r"\(\s*continued\s*\)", ln, re.I):
+                    continue        # wrapped heading: '(Continued)' alone on a line is not part of the next name
                 h = HEADER_RE.match(ln)
                 if h:
                     label = CONTINUED_RE.sub("", h.group("label").strip())

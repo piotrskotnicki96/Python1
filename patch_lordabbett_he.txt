@@ -1,0 +1,153 @@
+"""
+Patch (2026-11-30): Holdings Editor (HE) as a name source by Primary Asset ID - run ONCE in the PS_Automation folder:
+    python patch_lordabbett_he.py
+Edits matcher.py AND launcher.py in place (backups *.bak_he). Safe to run twice. Keeps the Vanguard patches.
+
+- Launcher: new optional field "HE / Holdings Editor (optional, file or folder)" (saved per client).
+- Matcher: when an HE file is given, every Alteryx row is first looked up by Primary Asset ID in HE (after the mapping
+  file, before the SOI). Name = HE Display Name (+ the client's name rules from the profile), Source = HE.
+  GREEN when that name also exists in the loaded SOI (after the same rules), otherwise YELLOW.
+  HE columns found by header: Fund Id, Primary Id, Display Name, Display Rate, Display Date (any sheet, header in the
+  first 30 rows). Several files (CY + PY, interim): the newest date in the file name (mm.dd.yyyy) wins, the same
+  fund is preferred.
+  No HE file = nothing changes (other clients).
+"""
+from pathlib import Path
+import shutil, sys
+
+HERE = Path(__file__).resolve().parent
+
+
+def patch(fname, edits, marker):
+    p = HERE / fname
+    s = p.read_text(encoding="utf-8")
+    if marker in s:
+        print(f"{fname}: already patched - nothing to do.")
+        return
+    for anchor, new, where in edits:
+        if s.count(anchor) != 1:
+            sys.exit(f"ERROR: {fname}: anchor not found exactly once: {anchor.strip()[:70]!r} - nothing changed, send me the file.")
+    for anchor, new, where in edits:
+        s = s.replace(anchor, (new + anchor) if where == "before" else (anchor + new))
+    shutil.copy2(p, p.with_name(fname + ".bak_he"))
+    p.write_text(s, encoding="utf-8")
+    print(f"{fname}: patched (backup {fname}.bak_he)")
+
+
+HE_CLASS = r'''
+# ============================ HOLDINGS EDITOR (HE) - name by Primary Asset ID ============================
+HE_HEADERS = {"fund": ["FUND ID", "FUND", "ACCOUNT"], "id": ["PRIMARY ID", "PRIMARY IDENTIFIER", "PRIMARY ASSET ID"],
+              "name": ["DISPLAY NAME"], "rate": ["DISPLAY RATE"], "date": ["DISPLAY DATE"]}
+
+
+class HoldingsEditor:
+    """HE export(s) = the SOI as Excel with the Primary Asset ID. File or folder; newest file first."""
+
+    def __init__(self, path, log=print):
+        p = Path(path)
+        files = [f for f in p.iterdir() if f.suffix.lower() in (".xlsx", ".xlsm", ".xls") and not f.name.startswith("~$")] \
+            if p.is_dir() else [p]
+
+        def fdate(f):
+            m = re.search(r"(\d{1,2})[.\-_](\d{1,2})[.\-_](20\d{2})", f.stem)
+            if m:
+                try:
+                    return (1, datetime(int(m.group(3)), int(m.group(1)), int(m.group(2))).timestamp())
+                except ValueError:
+                    pass
+            return (0, f.stat().st_mtime)
+        files.sort(key=fdate, reverse=True)
+        self.index, n_rows = {}, 0
+        for f in files:
+            book = pd.ExcelFile(f, engine=_excel_engine())
+            for sh in book.sheet_names:
+                head = pd.read_excel(book, sheet_name=sh, header=None, nrows=30, dtype=str)
+                hdr_row, cols = None, {}
+                for i, r in head.iterrows():
+                    vals = [_hdr(v) for v in r.tolist()]
+                    found = {k: next((j for j, v in enumerate(vals) if v in al), None) for k, al in HE_HEADERS.items()}
+                    if found["id"] is not None and found["name"] is not None:
+                        hdr_row, cols = i, found
+                        break
+                if hdr_row is None:
+                    continue
+                t = pd.read_excel(book, sheet_name=sh, header=hdr_row)
+                cn = list(t.columns)
+                for _, r in t.iterrows():
+                    aid = norm_aid(r[cn[cols["id"]]])
+                    nm = r[cn[cols["name"]]]
+                    if not aid or _isna(nm) or not str(nm).strip():
+                        continue
+                    rate = to_float(r[cn[cols["rate"]]]) if cols.get("rate") is not None else None
+                    dt = to_date(r[cn[cols["date"]]]) if cols.get("date") is not None else None
+                    fund = _fid(r[cn[cols["fund"]]]) if cols.get("fund") is not None else ""
+                    self.index.setdefault(aid, []).append({"fund": fund, "name": str(nm).strip(), "rate": rate,
+                                                           "date": dt, "file": f.name, "sheet": sh})
+                    n_rows += 1
+                log(f"HE: {f.name} / {sh}: header row {hdr_row + 1}, columns {[cn[j] for j in cols.values() if j is not None]}")
+        self._soi_names = None
+        log(f"HE: {len(files)} file(s), {n_rows} rows, {len(self.index)} Primary Asset IDs")
+
+    def lookup(self, row):
+        aid = norm_aid(row.get("asset_id"))
+        hits = self.index.get(aid) or (self.index.get(aid.zfill(9)) if aid.isdigit() else None)
+        if not hits:
+            return None
+        same = [h for h in hits if h["fund"] and h["fund"] == row.get("fund_id")]
+        return (same or hits)[0], {h["name"] for h in hits}
+
+    def soi_names(self, book, cfg):
+        if self._soi_names is None:
+            self._soi_names = {(t, norm(apply_name_style(iss, t, cfg)))
+                               for (t, _n), iss in (book.items.items() if book is not None else [])}
+        return self._soi_names
+
+
+def he_result(row, hit, cfg, book):
+    h, all_names = hit
+    he = cfg.get("_he")
+    styled = apply_name_style(h["name"], row["_kind"], cfg)
+    in_soi = (row["_kind"], norm(styled)) in he.soi_names(book, cfg)
+    notes = [f"name from HE by Primary Asset ID ({h['file']}" + (f", fund {h['fund']}" if h["fund"] else "") + ")"]
+    st = GREEN if in_soi else YELLOW
+    if not in_soi:
+        notes.append("HE name not found in the loaded SOI (after the name rules) - check spelling")
+    if len(all_names) > 1:
+        st = YELLOW
+        notes.append("HE has different names for this ID: " + " | ".join(sorted(all_names)[:3]))
+    return dict(name=h["name"], src="HE", method="Asset ID (HE)", score=None, status=st, note="; ".join(notes),
+                soi_hold=None, ref_cpn=h["rate"], ref_mat=h["date"])
+
+'''
+
+M_LOOKUP = '''    he = cfg.get("_he")
+    if he is not None:
+        hit = he.lookup(row)
+        if hit:
+            return he_result(row, hit, cfg, book)
+
+'''
+M_LOAD = '''    he_path = (external_paths or {}).get("HE")
+    cfg["_he"] = HoldingsEditor(he_path, log) if he_path else None
+'''
+
+patch("matcher.py", [
+    ("def _add_designation(", HE_CLASS, "before"),
+    ('    if row["_kind"] == "Debt" and row["_zcp"] and not row.get("_zcp_retry"):\n', M_LOOKUP, "before"),
+    ('    externals = []\n    for label in cfg["external_order"]:\n', M_LOAD, "before"),
+], "class HoldingsEditor")
+
+patch("launcher.py", [
+    ('        ("pval", "PVAL (optional, file or folder)", "xlsx"),\n',
+     '        ("he", "HE / Holdings Editor (optional, file or folder)", "xlsx"),\n', "after"),
+    ('"bloomberg", "pval", "tj", "tj_on"]', '', "after"),
+    ('(("bloomberg", "BLOOMBERG"), ("pval", "PVAL"))', '', "after"),
+], '("he", "HE / Holdings Editor')
+# the two small replacements in launcher.py (key list + externals) are done here, after the field was added
+p = HERE / "launcher.py"
+s = p.read_text(encoding="utf-8")
+if '"pval", "he", "tj"' not in s:
+    s = s.replace('"bloomberg", "pval", "tj", "tj_on"]', '"bloomberg", "pval", "he", "tj", "tj_on"]', 1)
+    s = s.replace('(("bloomberg", "BLOOMBERG"), ("pval", "PVAL"))', '(("bloomberg", "BLOOMBERG"), ("pval", "PVAL"), ("he", "HE"))', 1)
+    p.write_text(s, encoding="utf-8")
+    print("launcher.py: HE added to saved settings and to step 2")
