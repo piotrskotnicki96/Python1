@@ -14,10 +14,12 @@ BUY_EV, SELL_EV = {"BUY": 1, "BUYCANCEL": -1}, {"SELL": 1, "SELLCANCEL": -1}
 ALIASES = {
     "account": ["account", "account number", "fund", "fund id"],
     "event": ["event type", "event"],
-    "name": ["name", "security name", "description"],
+    "name": ["name", "issue description", "issue name", "security name", "security description", "description", "asset name", "long name"],
     "aid": ["primary asset id", "primary asset", "asset id"],
     "pos": ["position", "quantity"],
     "pb": ["principal base", "principal (base)"],
+    "sec": ["security type"],
+    "sub": ["sub security type", "sub security"],
 }
 EXTS = (".xlsx", ".xlsm", ".xls", ".csv")
 TOL_POS, TOL_AMT = 0.5, 1.0
@@ -34,6 +36,25 @@ def _acct(v):
     return _aid(v).lstrip("0") or _aid(v)
 
 
+def _nname(v):
+    return re.sub(r"\s+", " ", str(v or "")).strip().upper() if v is not None and v == v else ""
+
+
+_SYN = {"CORPORATION": "CORP", "INCORPORATED": "INC", "LIMITED": "LTD", "COMPANY": "CO", "HOLDINGS": "HLDGS",
+        "HOLDING": "HLDGS", "GROUP": "GRP"}
+
+
+def _core(v):
+    """Name without /CCY/ tag, CDI, punctuation; corp-suffix synonyms unified. Preference / GDR / ADR / class
+    stay in the name (they are different securities)."""
+    t = _nname(v)
+    if not t:
+        return ""
+    t = re.sub(r"/[A-Z]{3}/", " ", t)
+    t = re.sub(r"[^A-Z0-9%]+", " ", t)
+    return " ".join(_SYN.get(w, w) for w in t.split() if w != "CDI")
+
+
 def _num(v):
     try:
         return float(str(v).replace(",", "").strip())
@@ -41,14 +62,18 @@ def _num(v):
         return 0.0
 
 
-def _read_one(path, log):
+def _read_one(path, log, sheet="trade journal", strict=False):
     p = Path(path)
     if p.suffix.lower() == ".csv":
         raw = pd.read_csv(p, header=None, dtype=object)
     else:
         xl = pd.ExcelFile(p)
-        sheet = next((s for s in xl.sheet_names if s.strip().lower() == "trade journal"), xl.sheet_names[0])
-        raw = xl.parse(sheet, header=None, dtype=object)
+        sh = next((x for x in xl.sheet_names if x.strip().lower() == sheet), None)
+        if sh is None:
+            if strict:
+                raise ValueError(f"sheet '{sheet}' not found")
+            sh = xl.sheet_names[0]
+        raw = xl.parse(sh, header=None, dtype=object)
     hdr_row = None
     for i in range(min(25, len(raw))):
         vals = {str(v).strip().lower() for v in raw.iloc[i] if pd.notna(v)}
@@ -74,6 +99,8 @@ def _read_one(path, log):
         "pos": [_num(v) for v in df[cols["pos"]]],
         "pb": [_num(v) for v in df[cols["pb"]]],
         "n": 1, "File": p.name,
+        "Sec": [str(v).strip().upper() if cols["sec"] and pd.notna(v) else "" for v in (df[cols["sec"]] if cols["sec"] else [None] * len(df))],
+        "Sub": [str(v).strip().upper() if cols["sub"] and pd.notna(v) else "" for v in (df[cols["sub"]] if cols["sub"] else [None] * len(df))],
     })
     return out[out["Asset ID"] != ""]
 
@@ -90,10 +117,14 @@ _RNS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _COL = _re.compile(r"[A-Z]+")
 
 
-def _sheet_path(z, want="trade journal"):
+def _sheet_path(z, want="trade journal", strict=False):
     wb = ET.fromstring(z.read("xl/workbook.xml"))
     sheets = [(s.get("name"), s.get(_RNS + "id")) for s in wb.iter(_NS + "sheet")]
-    rid = next((r for n, r in sheets if n.strip().lower() == want), sheets[0][1])
+    rid = next((r for n, r in sheets if n.strip().lower() == want), None)
+    if rid is None:
+        if strict:
+            raise ValueError(f"sheet '{want}' not found")
+        rid = sheets[0][1]
     rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
     for r in rels:
         if r.get("Id") == rid:
@@ -200,13 +231,13 @@ def _rows(z, path, limit=None, keep=None):
                         return
 
 
-def _read_stream(path, log):
+def _read_stream(path, log, sheet="trade journal", strict=False):
     """Streams the sheet XML (no pandas / openpyxl cell objects, shared strings loaded only where needed):
     only the needed columns, aggregated on the fly. Works for files with millions of rows."""
     need = {"event": ALIASES["event"], "aid": ALIASES["aid"], "pos": ALIASES["pos"], "pb": ALIASES["pb"],
-            "account": ALIASES["account"], "name": ALIASES["name"]}
+            "account": ALIASES["account"], "name": ALIASES["name"], "sec": ALIASES["sec"], "sub": ALIASES["sub"]}
     with zipfile.ZipFile(path) as z:
-        sp = _sheet_path(z)
+        sp = _sheet_path(z, sheet, strict)
         # 1) header: first rows only
         head = list(_rows(z, sp, limit=40))     # [(row number, cells)]
         idx = {tok[1] for _, r in head for tok in r.values() if tok[0] == "s"}
@@ -221,16 +252,25 @@ def _read_stream(path, log):
             if "event type" in low and ("primary asset id" in low or "asset id" in low):
                 cols = {k: next((low[x] for x in al if x in low), None) for k, al in need.items()}
                 hdr_pos = rn
+                name_cols = sorted((k for k, tok in r.items() if txt(tok).strip().lower() in ALIASES["name"]),
+                                   key=lambda k: ALIASES["name"].index(txt(r[k]).strip().lower()))   # priority order
+                hdr_txt = {k: txt(tok).strip() for k, tok in r.items()}
                 break
         if cols is None:
             raise ValueError("header row with 'Event Type' and 'Primary Asset ID' not found")
         miss = [k for k in ("event", "aid", "pos", "pb", "account") if cols[k] is None]
         if miss:
             raise ValueError(f"missing column(s) {miss}")
+        if name_cols:
+            log("  name column(s): " + ", ".join(f"{c} '{hdr_txt[c]}'" for c in name_cols))
+        else:
+            cand = [f"{c} '{h}'" for c, h in hdr_txt.items() if any(w in h.lower() for w in ("name", "desc", "security", "issue"))]
+            log("  WARNING: no NAME column found in the Trade Journal header. Columns that may hold it: "
+                + (", ".join(cand) if cand else "none") + " - tell me which one")
         # 2) data: aggregate by raw tokens (strings are still indices here)
         agg = {}
         nrows = 0
-        for rn, cells in _rows(z, sp, keep={v for v in cols.values() if v}):
+        for rn, cells in _rows(z, sp, keep={v for v in cols.values() if v} | set(name_cols)):
             if rn <= hdr_pos:
                 continue
             nrows += 1
@@ -241,44 +281,54 @@ def _read_stream(path, log):
             if (p and p[0] == "s") or (b and b[0] == "s"):
                 raise ValueError("Position / Principal Base stored as text")
             k = (ev, aid, ac)
+            nm = next((cells[c] for c in name_cols if c in cells and str(cells[c][1]).strip() != ""), None)
             a = agg.get(k)
             if a is None:
-                a = agg[k] = [cells.get(cols["name"]) if cols["name"] else None, 0.0, 0.0, 0]
+                a = agg[k] = [nm, 0.0, 0.0, 0, cells.get(cols["sec"]) if cols["sec"] else None,
+                              cells.get(cols["sub"]) if cols["sub"] else None]
+            elif a[0] is None and nm is not None:       # first line of this security had no name
+                a[0] = nm
             a[1] += abs(_num(p[1] if p else 0))
             a[2] += abs(_num(b[1] if b else 0))
             a[3] += 1
         # 3) resolve only the strings that are still needed
         want = set()
         for (ev, aid, ac), v in agg.items():
-            for tok in (ev, aid, ac, v[0]):
+            for tok in (ev, aid, ac, v[0], v[4], v[5]):
                 if tok is not None and tok[0] == "s":
                     want.add(tok[1])
         sst = _shared_subset(z, want)
     rows = []
     for (ev, aid, ac), v in agg.items():
         e = txt(ev).strip().upper()
-        if e not in BUY_EV and e not in SELL_EV:
+        if not e:
             continue
         ai = _aid(txt(aid))
         if not ai:
             continue
         rows.append({"Fund Id": _acct(txt(ac)) if ac else "", "Event": e, "Name": txt(v[0]) if v[0] else "",
-                     "Asset ID": ai, "pos": v[1], "pb": v[2], "n": v[3], "File": Path(path).name})
+                     "Asset ID": ai, "pos": v[1], "pb": v[2], "n": v[3], "File": Path(path).name,
+                     "Sec": txt(v[4]).strip().upper() if v[4] else "", "Sub": txt(v[5]).strip().upper() if v[5] else ""})
     out = pd.DataFrame(rows)
+    if len(out) and name_cols:
+        blank = int((out["Name"].astype(str).str.strip() == "").sum())
+        if blank:
+            log(f"  WARNING: {blank} of {len(out)} security lines have an empty NAME in the Trade Journal")
     # same key can appear twice after resolving (e.g. 'BUY' and 'buy ') - sum them
     if not out.empty:
         out = out.groupby(["Fund Id", "Event", "Asset ID", "File"], as_index=False).agg(
-            Name=("Name", "first"), pos=("pos", "sum"), pb=("pb", "sum"), n=("n", "sum"))
+            Name=("Name", "first"), pos=("pos", "sum"), pb=("pb", "sum"), n=("n", "sum"),
+            Sec=("Sec", "first"), Sub=("Sub", "first"))
     log(f"  {Path(path).name}: {nrows:,} rows read, {len(out)} security lines")
     return out
 
 
-def _read_cached(path, log, cache_dir):
+def _read_cached(path, log, cache_dir, sheet="trade journal", strict=False):
     p = Path(path)
     cache = None
     if cache_dir:
         st = p.stat()
-        key = hashlib.md5(f"{p.resolve()}|{st.st_size}|{int(st.st_mtime)}|tj3".encode()).hexdigest()
+        key = hashlib.md5(f"{p.resolve()}|{st.st_size}|{int(st.st_mtime)}|tj7|{sheet}".encode()).hexdigest()
         cache = Path(cache_dir) / f"tj_{key}.pkl"
         if cache.exists():
             try:
@@ -290,14 +340,14 @@ def _read_cached(path, log, cache_dir):
     t0 = time.time()
     if p.suffix.lower() in (".xlsx", ".xlsm"):
         try:
-            df = _read_stream(p, log)
+            df = _read_stream(p, log, sheet, strict)
         except Exception as e:  # noqa: BLE001 - odd file: fall back to the slow reader
             if "memory" in str(e).lower():
                 raise ValueError(f"file too large to read ({e})")
             log(f"  {p.name}: fast reader failed ({e}) - slow reader")
-            df = _read_one(p, log)
+            df = _read_one(p, log, sheet, strict)
     else:
-        df = _read_one(p, log)
+        df = _read_one(p, log, sheet, strict)
     log(f"  {p.name}: read in {time.time() - t0:.0f}s")
     if cache is not None:
         try:
@@ -309,56 +359,536 @@ def _read_cached(path, log, cache_dir):
     return df
 
 
-def load(path, log=print, cache_dir=None):
-    """File or folder -> long table of BUY/SELL(+CANCEL) rows."""
+def _combine(parts):
+    return pd.concat(parts, ignore_index=True)
+
+
+def _signed(df, keep_all):
+    """BUY/SELL(+CANCEL): Side + sign (cancel = minus). keep_all: every other event too (sign by '...CANCEL'), Side ''."""
+    sgn = {**{e: ("Purchases", s) for e, s in BUY_EV.items()}, **{e: ("Sales", s) for e, s in SELL_EV.items()}}
+    if not keep_all:
+        df = df[df["Event"].isin(sgn)].copy()
+    else:
+        df = df.copy()
+    df["Side"] = df["Event"].map(lambda e: sgn[e][0] if e in sgn else "")
+    sign = df["Event"].map(lambda e: sgn[e][1] if e in sgn else (-1 if e.endswith("CANCEL") else 1))
+    df["Position"] = df["pos"].abs() * sign
+    df["Principal Base"] = df["pb"].abs() * sign
+    return df
+
+
+def _files(path):
     p = Path(path)
-    files = [p] if p.is_file() else sorted(f for f in p.iterdir()
-                                          if f.suffix.lower() in EXTS and not f.name.startswith("~$"))
+    return [p] if p.is_file() else sorted(f for f in p.iterdir()
+                                         if f.suffix.lower() in EXTS and not f.name.startswith("~$"))
+
+
+def _load(path, log, cache_dir, all_events, sheet="trade journal", strict=False, label="Trade Journal"):
+    files = _files(path)
     parts = []
     for f in files:
         try:
-            parts.append(_read_cached(f, log, cache_dir))
+            parts.append(_read_cached(f, log, cache_dir, sheet, strict))
         except Exception as e:  # noqa: BLE001 - one bad file must not stop the others
-            log(f"  Trade Journal {f.name}: skipped ({e})")
+            log(f"  {label} {f.name}: skipped ({e})")
     if not parts:
-        raise ValueError(f"No readable Trade Journal in {p}")
-    tj = pd.concat(parts, ignore_index=True)
-    sgn = {**{e: (1, "Purchases", s) for e, s in BUY_EV.items()}, **{e: (1, "Sales", s) for e, s in SELL_EV.items()}}
-    tj = tj[tj["Event"].isin(sgn)].copy()
-    tj["Side"] = tj["Event"].map(lambda e: sgn[e][1])
-    sign = tj["Event"].map(lambda e: sgn[e][2])
-    tj["Position"] = tj["pos"].abs() * sign
-    tj["Principal Base"] = tj["pb"].abs() * sign
-    log(f"Trade Journal: {len(files)} file(s), {tj['Fund Id'].nunique()} fund(s), {len(tj)} BUY/SELL rows")
+        raise ValueError(f"No readable {label} in {path}")
+    tj = _signed(_combine(parts), all_events)
+    log(f"{label}: {len(files)} file(s), {tj['Fund Id'].nunique()} fund(s), {len(tj)} "
+        f"{'event' if all_events else 'BUY/SELL'} rows")
     return tj
+
+
+def load(path, log=print, cache_dir=None):
+    """File or folder -> long table of BUY/SELL(+CANCEL) rows."""
+    return _load(path, log, cache_dir, False)
+
+
+def load_all(path, log=print, cache_dir=None):
+    """Same, but EVERY event type (NONTAXSPINP, TAXAWARDED, ...) - for the 'TJ Events' check (cached read)."""
+    return _load(path, log, cache_dir, True)
+
+
+def load_tt(folder, log=print, cache_dir=None, sheet="total transactions"):
+    """Sheet 'Total Transactions' of the Alteryx files (folder or file): the source of the manual PIVOT TT."""
+    return _load(folder, log, cache_dir, False, sheet=sheet, strict=True, label="Total Transactions")
 
 
 def pivot(tj):
     g = tj.groupby(["Fund Id", "Side", "Asset ID"], as_index=False).agg(
         Name=("Name", "first"), Position=("Position", "sum"), **{"Principal Base": ("Principal Base", "sum")},
-        Events=("n", "sum"))
+        Events=("n", "sum"), Sec=("Sec", "first"), Sub=("Sub", "first"))
     return g
 
 
-def apply(rv, tj, log=print):
-    """Returns (rv with TJ columns, {sheet name: DataFrame})."""
+import os
+# Extra information sheets (TJ Pivot, TJ Same Name, TJ Proposals, long TJ Events) are written only for debugging:
+# set the environment variable PS_TJ_DEBUG=1 (or DEBUG_SHEETS = True). Default: Review, Review merged, Recon Diff.
+DEBUG_SHEETS = os.environ.get("PS_TJ_DEBUG", "") not in ("", "0")
+TJ_COLUMNS = os.environ.get("PS_TJ_COLUMNS", "") not in ("", "0")
+MIN_ROWS, THRESH_PCT = 20, 1.0   # publication rule: top 20 lines or > 1% of the side total
+
+# ============================ REVIEW MERGED (new sheet, the Review itself is never changed) ============================
+# One security can sit under several Primary Asset IDs (old / new SEDOL, CDI vs ordinary line ...). The Trade Journal
+# pivoted by NAME shows them together; Alteryx lists each ID on its own line. 'Review merged' = the Review list with
+# the IDs of one name added up and the list ranked again (top MIN_ROWS lines or > THRESH_PCT % of the side total in the
+# Trade Journal). Equities: same TJ name. Bonds: Review rows with the same Final Name (issuer + coupon + maturity),
+# because the TJ names of one bond differ per series (SER 189 / SER G).
+DEBT_HINT = re.compile(r"%|\d{1,2}/\d{1,2}/\d{2,4}|\b(BOND|BONDS|NOTE|NOTES|BILL|BILLS|TREASURY|DEBENTURE|FRN|ZCP|MTN|EMTN)\b",
+                       re.I)
+_UP = {"SA", "AG", "NV", "SE", "ASA", "SPA", "AB", "BV", "KK", "PT", "AS", "HK", "US", "UK", "ADR", "GDR", "REIT"}
+_LOW = {"PLC": "plc", "LTD": "Ltd", "CORP": "Corp", "INC": "Inc", "CO": "Co", "OF": "of", "AND": "and"}
+_ST_RANK = {"GREEN": 0, "YELLOW": 1, "RED": 2}
+
+
+def _pretty(n):
+    """'NASPERS LTD-N SHS /ZAR/' -> 'Naspers Ltd N Shs' (only a starting point for a name that must be checked)."""
+    words = _core(n).split()
+    return " ".join(w if w in _UP else _LOW.get(w, w.capitalize()) for w in words)
+
+
+def _tokens(v):
+    return [t for t in re.split(r"[,;\s]+", str(v)) if t] if v is not None and v == v else []
+
+
+def _f(v):
+    try:
+        return 0.0 if v is None or v != v else float(str(v).replace(",", ""))
+    except ValueError:
+        return 0.0
+
+
+def _ss(r):
+    """(Security Type, Sub Security Type) of a TJ / Total Transactions line - shares of one name but another type
+    (preference, ADR ...) are different securities."""
+    f = lambda v: "" if v is None or v != v else str(v).strip().upper()   # noqa: E731
+    return f(r.get("Sec")), f(r.get("Sub"))
+
+
+def build_merged(rv, pv, key, row_found, rev_info, log=print, class_of=None):
+    """-> (Review merged DataFrame, 'Dropped after merge' DataFrame, {Review row position: note})."""
+    rvr = rv.reset_index(drop=True)
+    found_of = dict(row_found)
+    key_pos = {}
+    for pos, found in row_found:
+        for k in found:
+            key_pos.setdefault(k, pos)
+    side_total = {}
+    for f_, s_, pb in zip(pv["Fund Id"], pv["Side"], pv["Principal Base"]):
+        side_total[(f_, s_)] = side_total.get((f_, s_), 0.0) + float(pb)
+
+    def _cls(k, r):
+        """Share class of an ID (preference / ADR / GDR / NVDR): HE first, then Bloomberg / PVAL (class_of callback); only when
+        none of them has the ID - from the name in Total Transactions."""
+        if class_of is not None:
+            try:
+                got = class_of(k[0], k[2], r.get("Name"))       # None = no HE / Bloomberg / PVAL entry for this ID
+            except Exception:  # noqa: BLE001 - optional source
+                got = None
+            if got is not None:
+                return tuple(sorted(got))
+        t = set(re.findall(r"\b(PREF\w*|PFD|ADR|GDR|NVDR)\b", str(r.get("Name") or "").upper()))
+        return tuple(sorted({"PREF" if x.startswith("PREF") or x == "PFD" else x for x in t}))
+
+    # TJ lines per (fund, side, core name) - equities only
+    by_core = {}
+    for k, r in key.items():
+        nm = r["Name"]
+        if isinstance(nm, str) and nm.strip() and not DEBT_HINT.search(nm):
+            c = _core(nm)
+            if c:
+                by_core.setdefault((k[0], k[1], c) + _ss(r) + (_cls(k, r),), []).append(k)
+
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        parent[find(a)] = find(b)
+
+    eq_rows = []
+    for pos, r in rvr.iterrows():
+        fid = _acct(r["Fund Id"])
+        find(("R", pos))
+        if r.get("Type") != "Equity" or pos not in found_of:
+            continue
+        eq_rows.append(pos)
+        side = r["Side"]
+        for k in found_of[pos]:
+            union(("R", pos), ("T", k))
+        desc_core = _core(r.get("Alteryx Description"))
+        cores = set()
+        for k in found_of[pos]:
+            ss_ = _ss(key[k]) + (_cls(k, key[k]),)
+            cores.add((_core(key[k]["Name"]),) + ss_)
+            if desc_core:
+                cores.add((desc_core,) + ss_)
+        for c in cores:
+            for k in by_core.get((fid, side) + c, []):
+                union(("R", pos), ("T", k))
+    # BONDS: the TJ names differ per series (SER 189 / SER G ...) but it is one bond when issuer + coupon + maturity
+    # are the same -> Review rows with the same Final Name (issuer coupon maturity) in one fund+side are joined
+    bond_groups = {}
+    for pos, r in rvr.iterrows():
+        if r.get("Type") == "Equity" or pos not in found_of:
+            continue
+        fn = r.get("Final Name") if isinstance(r.get("Final Name"), str) and r.get("Final Name").strip() else None
+        if fn is None or not DEBT_HINT.search(fn):
+            continue
+        kk = (_acct(r["Fund Id"]), r["Side"], re.sub(r"[^a-z0-9%./]+", "", fn.lower()))
+        bond_groups.setdefault(kk, []).append(pos)
+    for ps_ in bond_groups.values():
+        for p_ in ps_[1:]:
+            union(("R", ps_[0]), ("R", p_))
+    # TJ-only groups of one name (>= 2 IDs) none of which is in the Review -> candidates for NEW lines
+    used_keys = set(key_pos)
+    for (fid, side, c, _s1, _s2, _s3), ks in by_core.items():
+        if len({k[2] for k in ks}) >= 2 and not any(k in used_keys or find(("T", k)) != ("T", k) for k in ks):
+            for k in ks[1:]:
+                union(("T", ks[0]), ("T", k))
+
+    comps = {}
+    for node in list(parent):
+        comps.setdefault(find(node), []).append(node)
+
+    ents = []
+    for nodes in comps.values():
+        pos_l = sorted(n[1] for n in nodes if n[0] == "R")
+        tkeys = [n[1] for n in nodes if n[0] == "T"]
+        if not pos_l and len({k[2] for k in tkeys}) < 2:
+            continue                                   # a lone TJ line that Alteryx did not list: not our business
+        in_rows = {k for p in pos_l for k in found_of.get(p, [])}
+        added = sorted((k for k in tkeys if k not in in_rows), key=lambda k: -key[k]["Principal Base"])
+        if not pos_l:
+            k0 = max(tkeys, key=lambda k: key[k]["Principal Base"])
+            fid, side = k0[0], k0[1]
+        else:
+            fid, side = _acct(rvr.at[pos_l[0], "Fund Id"]), rvr.at[pos_l[0], "Side"]
+        ents.append({"fid": fid, "side": side, "pos": pos_l, "added": added, "tkeys": tkeys})
+
+    out, dropped, notes = [], [], {}
+    by_block = {}
+    for e in ents:
+        by_block.setdefault((e["fid"], e["side"]), []).append(e)
+    for (fid, side), es in by_block.items():
+        for e in es:
+            rows = [rvr.loc[p] for p in e["pos"]]
+            e["nom0"] = sum(_f(r.get("Nominal")) for r in rows)
+            e["amt0"] = sum(_f(r.get("Amount")) for r in rows)
+            e["nom"] = e["nom0"] + sum(float(key[k]["Position"]) for k in e["added"])
+            e["amt"] = e["amt0"] + sum(float(key[k]["Principal Base"]) for k in e["added"])
+            nos = [r.get("No") for r in rows if not pd.isna(r.get("No"))]
+            e["old_no"] = min(nos) if nos else None
+        tot = side_total.get((fid, side), 0.0)
+
+        def passes(rank, amt):
+            return rank <= MIN_ROWS or (tot > 0 and amt / tot * 100 > THRESH_PCT)
+        # where the Review (Alteryx) list had it, by Alteryx's own numbers
+        review_order = sorted([e for e in es if e["pos"]], key=lambda e: (e["old_no"] if e["old_no"] is not None else 1e9))
+        for rk, e in enumerate(review_order, 1):
+            e["pass_before"] = passes(rk, e["amt0"])
+        for e in es:
+            e.setdefault("pass_before", False)
+        ranked = sorted(es, key=lambda e: -e["amt"])
+        for rk, e in enumerate(ranked, 1):
+            e["merged"] = bool(e["added"]) or len(e["pos"]) > 1
+            e["new"] = not e["pos"]
+            e["rank_after"] = rk
+            ok = passes(rk, e["amt"])
+            if e["new"]:
+                e["keep"] = ok                       # a new line only enters when it meets the rule
+            else:
+                e["keep"] = ok or not e["pass_before"]   # dropped only when the MERGE pushed it below the rule
+        for n, e in enumerate([e for e in ranked if e["keep"]], 1):
+            e["no"] = n
+        for e in ranked:
+            if not e["keep"]:
+                e["no"] = None
+        # build rows
+        for e in ranked:
+            if e["new"] and not e["keep"]:
+                continue
+            rows = [rvr.loc[p] for p in e["pos"]]
+            anchor = max(rows, key=lambda r: _f(r.get("Amount"))) if rows else None
+            ids = []
+            for r in sorted(rows, key=lambda r: -_f(r.get("Amount"))):
+                for t in _tokens(r.get("Asset ID")):
+                    if t not in ids:
+                        ids.append(t)
+            ids += [k[2] for k in e["added"] if k[2] not in ids]
+            if not rows:
+                ids = [k[2] for k in sorted(e["tkeys"], key=lambda k: -key[k]["Principal Base"])]
+            parts = []
+            for r in rows:
+                parts.append(f"{r.get('Asset ID')} (Review No {int(r['No']) if not pd.isna(r.get('No')) else '?'}: "
+                             f"{_f(r.get('Nominal')):,.0f} / {_f(r.get('Amount')):,.0f})")
+            parts += [f"{k[2]} (TJ only: {key[k]['Position']:,.0f} / {key[k]['Principal Base']:,.0f})" for k in e["added"]]
+            if e["new"]:
+                top = max(e["tkeys"], key=lambda k: key[k]["Principal Base"])
+                nm0 = key[top]["Name"]
+                change, status = "NEW", "RED"
+                fin = f"{_pretty(nm0)} [NAME?]"
+                note = "NEW line: not in the Alteryx list, but the IDs of this name together meet the rule - " \
+                       "name taken from the Trade Journal, check it: " + "; ".join(parts_t for parts_t in
+                       [f"{k[2]} ({key[k]['Position']:,.0f} / {key[k]['Principal Base']:,.0f})" for k in e["tkeys"]])
+                rec = {"Fund Id": fid, "SOI Fund": None, "Side": side, "No": e["no"], "Old No": None, "Change": change,
+                       "Asset ID": ", ".join(ids), "Alteryx Description": nm0, "Type": "Equity", "Coupon": None,
+                       "Maturity": None, "Nominal": e["nom"], "Amount": e["amt"], "Review Nominal": None,
+                       "Review Amount": None, "Added from TJ": "", "Final Name": fin, "Status": status,
+                       "Comments": note}
+            else:
+                same_rank = e["old_no"] is not None and e["no"] == e["old_no"] and len(e["pos"]) == 1
+                if e["merged"]:
+                    change = "MERGED"
+                elif same_rank:
+                    change = "UNCHANGED"
+                else:
+                    change = "RE-RANKED"
+                status = max((r.get("Status") for r in rows), key=lambda s_: _ST_RANK.get(s_, 0))
+                if e["merged"] and status == "GREEN":
+                    status = "YELLOW"
+                note = ""
+                if e["merged"]:
+                    note = "MERGED: " + " + ".join(parts) + f" = {e['nom']:,.0f} / {e['amt']:,.0f}"
+                if e["no"] is not None and e["old_no"] is not None and e["no"] != e["old_no"]:
+                    note += ("; " if note else "") + f"rank {int(e['old_no'])} -> {e['no']}"
+                oc = "; ".join(str(r.get("Comments")) for r in rows if isinstance(r.get("Comments"), str) and r.get("Comments"))
+                if oc:
+                    note += ("; " if note else "") + oc
+                rec = {"Fund Id": anchor["Fund Id"], "SOI Fund": anchor.get("SOI Fund"), "Side": side, "No": e["no"],
+                       "Old No": ", ".join(str(int(r["No"])) for r in rows if not pd.isna(r.get("No"))),
+                       "Change": change, "Asset ID": ", ".join(ids), "Alteryx Description": anchor.get("Alteryx Description"),
+                       "Type": anchor.get("Type"), "Coupon": anchor.get("Coupon"), "Maturity": anchor.get("Maturity"),
+                       "Nominal": e["nom"], "Amount": e["amt"], "Review Nominal": e["nom0"], "Review Amount": e["amt0"],
+                       "Added from TJ": ", ".join(k[2] for k in e["added"]),
+                       "Final Name": anchor.get("Final Name"), "Status": status, "Comments": note}
+                if e["merged"]:
+                    for p in e["pos"]:
+                        notes[p] = "merged in 'Review merged': " + " + ".join(parts) + f" -> rank {e['no']}"
+            if e["no"] is None:
+                dropped.append({**rec, "No": None, "Change": "DROPPED",
+                                "Comments": f"below the rule after the merge (rank {e['rank_after']}"
+                                            f", {e['amt'] / tot * 100 if tot else 0:.2f}% of the side total); " + rec["Comments"]})
+            else:
+                out.append(rec)
+    cols = ["Fund Id", "SOI Fund", "Side", "No", "Old No", "Change", "Asset ID", "Alteryx Description", "Type", "Coupon",
+            "Maturity", "Nominal", "Amount", "Review Nominal", "Review Amount", "Added from TJ", "Final Name", "Status",
+            "Comments"]
+    mg = pd.DataFrame(out, columns=cols)
+    dr = pd.DataFrame(dropped, columns=cols)
+    if len(mg):
+        mg["_s"] = mg["Side"].map({"Purchases": 0, "Sales": 1}).fillna(2)
+        mg = mg.sort_values(["Fund Id", "_s", "No"], kind="stable").drop(columns="_s").reset_index(drop=True)
+    n_m = int((mg["Change"] == "MERGED").sum()) if len(mg) else 0
+    n_n = int((mg["Change"] == "NEW").sum()) if len(mg) else 0
+    log(f"Review merged: {len(mg)} line(s), {n_m} merged, {n_n} new, {len(dr)} dropped below the rule "
+        f"(top {MIN_ROWS} / > {THRESH_PCT:g}% of the side total)")
+    return mg, dr, notes
+
+
+
+
+
+def _found_rows(rv, key):
+    """Per Review row (position): the keys (fund, side, ID) of `key` that its Asset ID(s) point to."""
+    out = []
+    for pos_, (_, r) in enumerate(rv.iterrows()):
+        fid = _acct(r["Fund Id"])
+        ids = [i for i in (x.strip().rstrip("*") for x in re.split(r"[,;/\s]+", _aid(r.get("Asset ID")))) if i]
+        found = [(fid, r["Side"], i) for i in ids if (fid, r["Side"], i) in key]
+        if found:
+            out.append((pos_, found))
+    return out
+
+
+_RECON_COLS = {"fund": "fund", "aid": "primary", "open": "opening", "buy": "purchases", "sell": "sales",
+               "other": "other", "close": "closing", "diff": "difference"}
+
+
+def _read_recon_one(path):
+    """Sheet 'Transaction Recon' (shares roll-forward per Primary Asset ID): Opening + Purchases - Sales + Other -
+    Closing = Difference. Reads the sheet XML directly (works inside a huge Trade Journal workbook)."""
+    with zipfile.ZipFile(path) as z:
+        sp = _sheet_path(z, "transaction recon", True)
+        rows = list(_rows(z, sp))
+        sst = _shared_subset(z, {tok[1] for _, r in rows for tok in r.values() if tok[0] == "s"})
+
+    def txt(tok):
+        return str(sst.get(tok[1], "") if tok[0] == "s" else tok[1])
+    hdr, cols = None, {}
+    for rn, r in rows:
+        low = {k: txt(t).strip().lower() for k, t in r.items()}
+        if any(v.startswith("primary") for v in low.values()) and any(v.startswith("difference") for v in low.values()):
+            hdr = rn
+            for name, pref in _RECON_COLS.items():
+                cols[name] = next((k for k, v in sorted(low.items(), key=lambda kv: (len(kv[0]), kv[0]))
+                                   if v.startswith(pref)), None)
+            break
+    if hdr is None or not cols.get("aid") or not cols.get("diff"):
+        raise ValueError("header with 'Primary Asset ID' and 'Difference' not found")
+    out = []
+    for rn, r in rows:
+        if rn <= hdr or cols["aid"] not in r:
+            continue
+        g = lambda k: txt(r[cols[k]]) if cols.get(k) and cols[k] in r else ""   # noqa: E731
+        aid = _aid(g("aid"))
+        if not aid:
+            continue
+        out.append({"Fund Id": _acct(g("fund")), "Asset ID": aid, "Opening": _num(g("open")), "Purchases": _num(g("buy")),
+                    "Sales": _num(g("sell")), "Other": _num(g("other")), "Closing": _num(g("close")),
+                    "Difference": _num(g("diff"))})
+    return pd.DataFrame(out)
+
+
+def load_recon(paths, log=print):
+    """Looks for the sheet 'Transaction Recon' in the given files / folders (Trade Journal workbooks first, then the
+    Alteryx files). Returns a DataFrame or None."""
+    parts = []
+    for path in paths:
+        if not path:
+            continue
+        try:
+            files = _files(path)
+        except Exception:  # noqa: BLE001
+            continue
+        for f in files:
+            if f.suffix.lower() not in (".xlsx", ".xlsm"):
+                continue
+            try:
+                d = _read_recon_one(f)
+            except Exception as e:  # noqa: BLE001 - no such sheet in this file is normal
+                if "not found" not in str(e):
+                    log(f"  Transaction Recon {f.name}: skipped ({e})")
+                continue
+            log(f"  Transaction Recon {f.name}: {len(d)} line(s), {int((d['Difference'].abs() > 0.5).sum())} with a Difference")
+            parts.append(d)
+    if not parts:
+        return None
+    return pd.concat(parts, ignore_index=True)
+
+
+def recon_diff_sheets(ev, rv, recon, log=print):
+    """Only the Primary Asset IDs with a Difference in 'Transaction Recon': the TJ events of each (like the manual pivot
+    BUY / BUYCANCEL / NONTAXSPINP / SELL ...) and whether one event (or all non-BUY/SELL events) explains the Difference."""
+    std = set(BUY_EV) | set(SELL_EV)
+    d = recon[recon["Difference"].abs() > TOL_POS].copy()
+    inrv = {}
+    for _, r in rv.iterrows():
+        for i in [x.strip().rstrip("*") for x in re.split(r"[,;/\s]+", _aid(r.get("Asset ID"))) if x.strip()]:
+            inrv.setdefault((_acct(r["Fund Id"]), i), []).append(
+                f"{r['Side']} {int(r['No']) if not pd.isna(r.get('No')) else '?'}")
+    by = {k: g for k, g in ev.groupby(["Fund Id", "Asset ID"])}
+    summ, longrows = [], []
+    for _, r in d.iterrows():
+        g = by.get((r["Fund Id"], r["Asset ID"]))
+        evs = {}
+        name = ""
+        if g is not None:
+            name = next((n for n in g["Name"] if isinstance(n, str) and n.strip()), "")
+            for e_, grp in g.groupby("Event"):
+                evs[e_] = (float(grp["Position"].sum()), float(grp["Principal Base"].sum()), int(grp["n"].sum()))
+        other = {e_: v for e_, v in evs.items() if e_ not in std}
+        tgt = abs(r["Difference"])
+        hit = [e_ for e_, v in other.items() if abs(abs(v[0]) - tgt) <= 1]
+        tot = sum(abs(v[0]) for v in other.values())
+        if hit:
+            why = "YES - " + ", ".join(f"{e_} {abs(other[e_][0]):,.0f}" for e_ in hit)
+        elif other and abs(tot - tgt) <= 1:
+            why = "YES - all other events together " + f"{tot:,.0f}"
+        elif other:
+            why = "PARTLY? other events: " + "; ".join(f"{e_} {abs(v[0]):,.0f}" for e_, v in other.items())
+        elif g is None:
+            why = "NO TJ LINES for this ID"
+        else:
+            why = "NO - no event other than BUY/SELL"
+        summ.append({"Fund Id": r["Fund Id"], "Asset ID": r["Asset ID"], "Name": name, "Opening": r["Opening"],
+                     "Purchases": r["Purchases"], "Sales": r["Sales"], "Other": r["Other"], "Closing": r["Closing"],
+                     "Difference": r["Difference"],
+                     "TJ events (Position)": "; ".join(f"{e_} {v[0]:,.0f}" for e_, v in sorted(evs.items())),
+                     "Explained by TJ event": why,
+                     "In Review": "YES" if (r["Fund Id"], r["Asset ID"]) in inrv else "no",
+                     "Review Side / No": "; ".join(inrv.get((r["Fund Id"], r["Asset ID"]), []))})
+        for e_, v in sorted(evs.items()):
+            longrows.append({"Fund Id": r["Fund Id"], "Asset ID": r["Asset ID"], "Name": name, "Difference": r["Difference"],
+                             "Event": e_, "Position": v[0], "Principal Base": v[1], "Lines": v[2]})
+    sm = pd.DataFrame(summ)
+    if len(sm):
+        sm["_o"] = sm["Explained by TJ event"].str.startswith("YES").astype(int)
+        sm = sm.sort_values(["Fund Id", "_o"], kind="stable").drop(columns="_o")
+    n_un = int((~sm["Explained by TJ event"].str.startswith("YES")).sum()) if len(sm) else 0
+    log(f"Transaction Recon: {len(sm)} Primary Asset ID(s) with a Difference, {n_un} not explained by a TJ event")
+    return sm, pd.DataFrame(longrows)
+
+
+def events_sheet(ev, rv, log=print):
+    """Recon helper: every event of the Trade Journal that is NOT BUY / SELL (+CANCEL) per Primary Asset ID
+    (spin-offs, mergers, awards ... - they change the shares without being a purchase or sale)."""
+    std = set(BUY_EV) | set(SELL_EV)
+    o = ev[~ev["Event"].isin(std)].copy()
+    funds = {_acct(f) for f in rv["Fund Id"]}
+    o = o[o["Fund Id"].isin(funds)]
+    if o.empty:
+        return pd.DataFrame(columns=["Fund Id", "Asset ID", "Name", "Event", "Position", "Principal Base", "Lines",
+                                     "In Review", "Review Side / No"])
+    g = o.groupby(["Fund Id", "Asset ID", "Event"], as_index=False).agg(
+        Name=("Name", "first"), Position=("Position", "sum"), **{"Principal Base": ("Principal Base", "sum")},
+        Lines=("n", "sum"))
+    inrv = {}
+    for _, r in rv.iterrows():
+        for i in [x.strip().rstrip("*") for x in re.split(r"[,;/\s]+", _aid(r.get("Asset ID"))) if x.strip()]:
+            inrv.setdefault((_acct(r["Fund Id"]), i), []).append(f"{r['Side']} {int(r['No']) if not pd.isna(r.get('No')) else '?'}")
+    g["In Review"] = ["YES" if (f, a) in inrv else "no" for f, a in zip(g["Fund Id"], g["Asset ID"])]
+    g["Review Side / No"] = ["; ".join(inrv.get((f, a), [])) for f, a in zip(g["Fund Id"], g["Asset ID"])]
+    g = g.sort_values(["Fund Id", "In Review", "Principal Base"], ascending=[True, False, False])
+    return g[["Fund Id", "Asset ID", "Name", "Event", "Position", "Principal Base", "Lines", "In Review",
+              "Review Side / No"]]
+
+
+def apply(rv, tj, log=print, tt=None, events=None, recon=None, class_of=None):
+    """Returns (rv with TJ columns, {sheet name: DataFrame}).
+    tt = Total Transactions (Alteryx file): when given, the merge ('Review merged') is built from it (like the manual
+    PIVOT TT) while the TJ columns / checks still compare with the Trade Journal `tj`. events = all TJ events."""
     pv = pivot(tj)
     key = {(r["Fund Id"], r["Side"], r["Asset ID"]): r for _, r in pv.iterrows()}
     funds_tj = set(pv["Fund Id"])
     rv = rv.copy()
     tp, tb, dp, db, st = [], [], [], [], []
     used = set()
+    rev_info = {}            # TJ key -> (Review No, Final Name) of the row it was matched to
+    row_found = []           # per Review row: the TJ keys it was matched to
+    names = {}
+    for k2, rw in key.items():
+        names.setdefault((k2[0], k2[1], _nname(rw["Name"])), []).append(k2)
     for _, r in rv.iterrows():
         fid = _acct(r["Fund Id"])
-        k = (fid, r["Side"], _aid(r.get("Asset ID")))
+        ids = [i for i in (x.strip().rstrip("*") for x in re.split(r"[,;/\s]+", _aid(r.get("Asset ID")))) if i]
         if fid not in funds_tj:
             tp.append(None); tb.append(None); dp.append(None); db.append(None); st.append("NO TJ FOR FUND")
             continue
-        t = key.get(k)
-        if t is None:
+        # Alteryx may merge one security under several IDs ("B10RZP7, BVZK7T9"): sum the TJ lines of all of them
+        found = [(fid, r["Side"], i) for i in ids if (fid, r["Side"], i) in key]
+        lost = [i for i in ids if (fid, r["Side"], i) not in key]
+        by_name = False
+        # temporary ID ('XXXX**'): the Trade Journal may already carry the permanent one -> try the security name
+        if lost and "**" in _aid(r.get("Asset ID")):
+            nm = _nname(r.get("Alteryx Description"))
+            extra = [k2 for k2 in names.get((fid, r["Side"], nm), []) if k2 not in found] if nm else []
+            if extra and not found:
+                found, lost, by_name = extra, [], True
+        if not found:
             tp.append(None); tb.append(None); dp.append(None); db.append(None); st.append("NOT IN TJ")
             continue
-        used.add(k)
+        t = {"Position": sum(key[f]["Position"] for f in found),
+             "Principal Base": sum(key[f]["Principal Base"] for f in found)}
+        used.update(found)
+        for f_ in found:
+            rev_info[f_] = (r.get("No"), r.get("Final Name"))
+        row_found.append((len(tp), found))
         nom = r.get("Nominal")
         amt = r.get("Amount")
         d1 = None if pd.isna(nom) else float(nom) - t["Position"]
@@ -369,27 +899,170 @@ def apply(rv, tj, log=print):
         if d2 is not None and abs(d2) > TOL_AMT:
             bad.append("Principal Base")
         tp.append(t["Position"]); tb.append(t["Principal Base"]); dp.append(d1); db.append(d2)
-        st.append("OK" if not bad else "DIFF: " + ", ".join(bad))
+        note = f" (no TJ line for {', '.join(lost)})" if lost else ""
+        if by_name:
+            note = " (temporary ID - matched by name)"
+        st.append(("OK" if not bad else "DIFF: " + ", ".join(bad)) + note)
     i = list(rv.columns).index("Status") + 1 if "Status" in rv.columns else len(rv.columns)
     # put the TJ block after Amount so it sits next to the numbers it checks
     j = list(rv.columns).index("Amount") + 1 if "Amount" in rv.columns else i
-    for n, (name, vals) in enumerate((("TJ Position", tp), ("TJ Principal Base", tb), ("Position Diff", dp),
-                                      ("Principal Base Diff", db), ("TJ Check", st))):
-        rv.insert(j + n, name, vals)
+    # information only: same NAME in the TJ under other IDs (same fund and side)
+    same = [""] * len(rv)
+    desc_of = {pos_: _nname(rv.iloc[pos_].get("Alteryx Description")) for pos_, _ in row_found}
+    for pos_, found in row_found:
+        if not found:
+            continue
+        fid_, side_ = found[0][0], found[0][1]
+        raw = {n_ for n_ in [_nname(key[f_]["Name"]) for f_ in found] + [desc_of[pos_]] if n_}
+        cores = {c_ for c_ in (_core(n_) for n_ in raw) if c_}
+        oth = []
+        for k2, rw in key.items():
+            if k2[0] != fid_ or k2[1] != side_ or k2 in found:
+                continue
+            n2 = _nname(rw["Name"])
+            if n2 and n2 in raw:
+                oth.append((k2, "exact"))
+            elif n2 and _core(n2) in cores:
+                oth.append((k2, "variant"))
+        same[pos_] = "; ".join(
+            f"{k2[2]} {key[k2]['Name']} [{kind}] ({key[k2]['Position']:,.0f} / {key[k2]['Principal Base']:,.0f}) "
+            + (f"= Review No {int(rev_info[k2][0])}" if k2 in rev_info and not pd.isna(rev_info[k2][0]) else "not in Review")
+            for k2, kind in sorted(oth, key=lambda x: -key[x[0]]["Principal Base"]))
+    if TJ_COLUMNS:       # old check of the Review rows against the Trade Journal - off (merge + Recon replace it)
+        for n, (name, vals) in enumerate((("TJ Position", tp), ("TJ Principal Base", tb), ("Position Diff", dp),
+                                          ("Principal Base Diff", db), ("TJ Check", st), ("TJ Same Name", same))):
+            rv.insert(j + n, name, vals)
 
     # sheet 'TJ Check': whole pivot, flagged
     pv = pv.copy()
     pv["In Review"] = [(f, s, a) in used for f, s, a in zip(pv["Fund Id"], pv["Side"], pv["Asset ID"])]
     rev_funds = {_acct(f) for f in rv["Fund Id"]}
-    pv = pv[pv["Fund Id"].isin(rev_funds)].sort_values(["Fund Id", "Side", "Principal Base"],
-                                                         ascending=[True, True, False])
+    pv = pv[pv["Fund Id"].isin(rev_funds)].copy()
+    nm_rv = {(_acct(f), sd, _aid(a)): n for f, sd, a, n in zip(rv["Fund Id"], rv["Side"], rv["Asset ID"],
+                                                          rv["Final Name"] if "Final Name" in rv else rv["Proposed Name"])}
+    pv["Name"] = [n if isinstance(n, str) and n.strip() else nm_rv.get((f, sd, a), "")
+                  for n, f, sd, a in zip(pv["Name"], pv["Fund Id"], pv["Side"], pv["Asset ID"])]
+    pv = pv.sort_values(["Fund Id", "Side", "Principal Base"], ascending=[True, True, False])
     # same name, different Primary Asset ID (merge candidates - information only, nothing is merged)
-    dn = pv.assign(_n=pv["Name"].astype(str).str.strip().str.upper())
-    dn = dn[dn.duplicated(["Fund Id", "Side", "_n"], keep=False)].drop(columns="_n")
-    dn = dn.sort_values(["Fund Id", "Side", "Name"])
-    n_ok = sum(s == "OK" for s in st)
+    dn = pv.assign(_n=pv["Name"].map(_core), _x=pv["Name"].map(_nname))
+    dn = dn[dn["_n"] != ""].copy()
+    dn["_ids"] = dn.groupby(["Fund Id", "Side", "_n"])["Asset ID"].transform("nunique")
+    dn = dn[dn["_ids"] > 1].copy()
+    dn["_nx"] = dn.groupby(["Fund Id", "Side", "_x"])["Asset ID"].transform("nunique")
+    dn["Name match"] = ["EXACT" if v > 1 else "VARIANT" for v in dn["_nx"]]
+    dn["Review No"] = [rev_info.get((f, sd, a), (None, None))[0] for f, sd, a in zip(dn["Fund Id"], dn["Side"], dn["Asset ID"])]
+    dn["Review Final Name"] = [rev_info.get((f, sd, a), (None, None))[1] for f, sd, a in zip(dn["Fund Id"], dn["Side"], dn["Asset ID"])]
+    dn = dn[dn.groupby(["Fund Id", "Side", "_n"])["In Review"].transform("any")].drop(columns=["_x", "_ids", "_nx"])
+    dn = dn.sort_values(["Fund Id", "Side", "_n", "Principal Base"], ascending=[True, True, True, False]).drop(columns="_n")
+    # sheet 'TJ Proposals': same name under several IDs, not yet in one Review row (information only)
+    g = pv.assign(_n=pv["Name"].map(_core), _x=pv["Name"].map(_nname))
+    g = g[g["_n"] != ""]
+    rv_amt = {}
+    for sd_, fd_, am_ in zip(rv["Side"], rv["Fund Id"], rv["Amount"]):
+        try:
+            rv_amt.setdefault((_acct(fd_), sd_), []).append(float(am_))
+        except (TypeError, ValueError):
+            pass
+    # TJ-wide ranking of every name group (several IDs of one name counted together) and share of the side total
+    ent = g.groupby(["Fund Id", "Side", "_n"], sort=False)["Principal Base"].sum().reset_index()
+    ent["_tot"] = ent.groupby(["Fund Id", "Side"])["Principal Base"].transform("sum")
+    ent["_rk"] = ent.groupby(["Fund Id", "Side"])["Principal Base"].rank(ascending=False, method="min")
+    ent_info = {(f_, s_, n_): (rk_, (pb_ / tt_ * 100 if tt_ else 0.0), tt_)
+                for f_, s_, n_, pb_, tt_, rk_ in zip(ent["Fund Id"], ent["Side"], ent["_n"], ent["Principal Base"],
+                                                      ent["_tot"], ent["_rk"])}
+    prop = []
+    for (fd_, sd_, nm_), grp in g.groupby(["Fund Id", "Side", "_n"], sort=False):
+        if grp["Asset ID"].nunique() < 2:
+            continue
+        nos = {rev_info[(fd_, sd_, a_)][0] for a_ in grp["Asset ID"] if (fd_, sd_, a_) in rev_info}
+        inrv = grp["In Review"]
+        if inrv.all() and len(nos) == 1:
+            continue  # already one Review row
+        tot = float(grp["Principal Base"].sum())
+        amts = rv_amt.get((fd_, sd_), [])
+        rank = 1 + sum(a_ > tot + 1 for a_ in amts)
+        if not inrv.any():
+            kind = "PROPOSAL - none of the IDs in Review"
+        elif inrv.all():
+            kind = "IDs in DIFFERENT Review rows"
+        else:
+            kind = "ADD missing ID(s) to Review row"
+        prop.append({
+            "Fund Id": fd_, "Side": sd_, "Type": kind,
+            "Name match": "EXACT" if grp["_x"].nunique() == 1 else "VARIANT (currency tag / CDI)",
+            "Name": grp.sort_values("Principal Base", ascending=False)["Name"].iloc[0],
+            "Asset IDs": ", ".join(grp.sort_values("Principal Base", ascending=False)["Asset ID"]),
+            "In Review (IDs)": ", ".join(a_ for a_, f_ in zip(grp["Asset ID"], inrv) if f_),
+            "Not in Review (IDs)": ", ".join(a_ for a_, f_ in zip(grp["Asset ID"], inrv) if not f_),
+            "Review No": ", ".join(str(int(x)) for x in sorted(n_ for n_ in nos if not pd.isna(n_))),
+            "Position (sum)": float(grp["Position"].sum()), "Principal Base (sum)": tot,
+            "Meets rule": " + ".join(x for x in (
+                f"TOP {MIN_ROWS}" if ent_info[(fd_, sd_, nm_)][0] <= MIN_ROWS else "",
+                f">{THRESH_PCT:g}%" if ent_info[(fd_, sd_, nm_)][1] > THRESH_PCT else "") if x) or "no",
+            "% of side total": round(ent_info[(fd_, sd_, nm_)][1], 2),
+            "TJ rank (grouped)": int(ent_info[(fd_, sd_, nm_)][0]),
+            "Would be rank": rank, "Review rows": len(amts),
+            "Last Review Amount": min(amts) if amts else None})
+    pcols = ["Fund Id", "Side", "Meets rule", "Type", "Name match", "Name", "Asset IDs", "In Review (IDs)", "Not in Review (IDs)",
+             "Review No", "Position (sum)", "Principal Base (sum)", "% of side total", "TJ rank (grouped)", "Would be rank",
+             "Review rows", "Last Review Amount"]
+    pr = pd.DataFrame(prop, columns=pcols)
+    if len(pr):
+        pr["_q"] = (pr["Meets rule"] == "no").astype(int)
+        pr = pr.sort_values(["Fund Id", "Side", "_q", "Principal Base (sum)"],
+                            ascending=[True, True, True, False]).drop(columns="_q")
+    n_q = int((pr["Meets rule"] != "no").sum()) if len(pr) else 0
+    log(f"Trade Journal proposals: {len(pr)} name group(s) with several IDs not yet in one Review row, "
+        f"{n_q} of them meet the top-{MIN_ROWS} / >{THRESH_PCT:g}% rule")
+    n_ok = sum(str(s).startswith("OK") for s in st)
     n_diff = sum(str(s).startswith("DIFF") for s in st)
     n_miss = sum(s in ("NOT IN TJ", "NO TJ FOR FUND") for s in st)
     log(f"Trade Journal check: {n_ok} OK, {n_diff} DIFF, {n_miss} not found in TJ; "
         f"{len(dn)} TJ lines share a name with another Asset ID (see 'TJ Same Name')")
-    return rv, {"TJ Pivot": pv, "TJ Same Name": dn}
+    extra = {}
+    try:
+        m_pv, m_key, m_rf, m_src = pv, key, row_found, "Trade Journal"
+        if tt is not None:
+            m_pv = pivot(tt)
+            m_pv = m_pv[m_pv["Fund Id"].isin({_acct(f) for f in rv["Fund Id"]})].copy()
+            m_key = {(r["Fund Id"], r["Side"], r["Asset ID"]): r for _, r in m_pv.iterrows()}
+            m_rf, m_src = _found_rows(rv, m_key), "Total Transactions"
+        log(f"Review merged: source = {m_src}")
+        mg, dr, mnotes = build_merged(rv, m_pv, m_key, m_rf, rev_info, log, class_of)
+        if "Merge" not in rv.columns:
+            rv["Merge"] = None
+        for p_, t_ in mnotes.items():
+            rv.iloc[p_, list(rv.columns).index("Merge")] = t_
+        if len(dr):          # one sheet: dropped lines at the end of their fund / side block (Change = DROPPED)
+            mg = pd.concat([mg, dr], ignore_index=True)
+            mg["_s"] = mg["Side"].map({"Purchases": 0, "Sales": 1}).fillna(2)
+            mg["_d"] = (mg["Change"] == "DROPPED").astype(int)
+            mg = mg.sort_values(["Fund Id", "_s", "_d", "No"], kind="stable").drop(columns=["_s", "_d"]).reset_index(drop=True)
+        extra["Review merged"] = mg
+    except Exception as e:  # noqa: BLE001 - the Review and the other TJ sheets must still be written
+        import traceback
+        log(f"WARNING: 'Review merged' not built ({e})")
+        log(traceback.format_exc())
+    if events is not None and recon is not None:
+        try:
+            sm, lg = recon_diff_sheets(events, rv, recon, log)
+            extra["Recon Diff"] = sm
+            if DEBUG_SHEETS:
+                extra["TJ Events"] = lg
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            log(f"WARNING: 'Recon Diff' not built ({e})")
+            log(traceback.format_exc())
+    elif events is not None:
+        log("WARNING: sheet 'Transaction Recon' not found - TJ Events lists ALL non-BUY/SELL events (cannot limit to the Difference)")
+        try:
+            ev_sheet = events_sheet(events, rv, log)
+            if DEBUG_SHEETS:
+                extra["TJ Events"] = ev_sheet
+            n_in = int((ev_sheet["In Review"] == "YES").sum()) if len(ev_sheet) else 0
+            log(f"TJ Events: {len(ev_sheet)} line(s) with an event other than BUY/SELL, {n_in} of them for a security in the Review")
+        except Exception as e:  # noqa: BLE001
+            log(f"WARNING: 'TJ Events' not built ({e})")
+    if DEBUG_SHEETS:
+        extra.update({"TJ Pivot": pv, "TJ Same Name": dn, "TJ Proposals": pr})
+    return rv, extra
