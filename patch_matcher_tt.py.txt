@@ -1,0 +1,74 @@
+"""Patch matcher.py (2 stages, safe to run again, backup matcher.py.bak):
+  1) merge ('Review merged') from the Total Transactions sheet of the Alteryx files + all TJ events
+  2) 'Recon Diff' / 'TJ Events': sheet 'Transaction Recon' (Trade Journal workbook or Alteryx file) - only IDs with a Difference
+Run next to matcher.py:  python patch_matcher_tt.py"""
+import shutil
+import sys
+from pathlib import Path
+
+p = Path(__file__).with_name("matcher.py")
+src = orig = p.read_text(encoding="utf-8")
+
+
+def sub(text, old, new):
+    if text.count(old) != 1:
+        print(f"STOP: anchor found {text.count(old)}x, expected 1:\n{old[:90]}"); sys.exit(1)
+    return text.replace(old, new)
+
+
+if "tj_check.load_tt" not in src:
+    src = sub(src, '''    tj, merge_log = None, None
+    if tj_path:
+        try:
+            import tj_check
+            tj = tj_check.load(tj_path, log, cache_dir)
+        except Exception as e:  # noqa: BLE001 - optional
+            log(f"WARNING: Trade Journal not read ({e}) - check and merge skipped")
+''', '''    tj, merge_log, tt, tj_events = None, None, None, None
+    if tj_path:
+        try:
+            import tj_check
+            tj = tj_check.load(tj_path, log, cache_dir)
+            try:
+                tj_events = tj_check.load_all(tj_path, log, cache_dir)     # all event types (cached read)
+            except Exception as e:  # noqa: BLE001 - optional
+                log(f"WARNING: TJ events not read ({e})")
+        except Exception as e:  # noqa: BLE001 - optional
+            log(f"WARNING: Trade Journal not read ({e}) - check and merge skipped")
+    try:
+        import tj_check
+        tt = tj_check.load_tt(alteryx_folder, log, cache_dir)      # sheet 'Total Transactions' of the Alteryx files
+    except Exception as e:  # noqa: BLE001 - optional
+        log(f"WARNING: sheet 'Total Transactions' not read ({e}) - 'Review merged' will use the Trade Journal")
+''')
+    src = sub(src, '''    extra = None
+    if tj is not None:
+        try:
+            import tj_check
+            rv, extra = tj_check.apply(rv, tj, log)''', '''    extra = None
+    if tj is not None or tt is not None:
+        try:
+            import tj_check
+            rv, extra = tj_check.apply(rv, tj if tj is not None else tt, log, tt=tt, events=tj_events)''')
+    src = sub(src, 'MATCHER_VERSION = "2026-11-19 client options (Lord Abbett)"',
+              'MATCHER_VERSION = "2026-12-02 merge from Total Transactions (+ 2026-11-19 client options)"')
+
+if "tj_check.load_recon" not in src:
+    src = sub(src, '''        log(f"WARNING: sheet 'Total Transactions' not read ({e}) - 'Review merged' will use the Trade Journal")
+''', '''        log(f"WARNING: sheet 'Total Transactions' not read ({e}) - 'Review merged' will use the Trade Journal")
+    recon = None
+    try:
+        import tj_check
+        recon = tj_check.load_recon([tj_path, alteryx_folder], log)    # sheet 'Transaction Recon' (only IDs with a Difference)
+    except Exception as e:  # noqa: BLE001 - optional
+        log(f"WARNING: sheet 'Transaction Recon' not read ({e})")
+''')
+    src = sub(src, 'tt=tt, events=tj_events)', 'tt=tt, events=tj_events, recon=recon)')
+    src = src.replace('MATCHER_VERSION = "2026-12-02 merge from Total Transactions (+ 2026-11-19 client options)"',
+                      'MATCHER_VERSION = "2026-12-02 merge from Total Transactions + Recon Diff (+ 2026-11-19 client options)"')
+
+if src == orig:
+    print("already patched"); sys.exit(0)
+shutil.copy(p, p.with_name("matcher.py.bak"))
+p.write_text(src, encoding="utf-8")
+print("matcher.py patched; backup: matcher.py.bak")
