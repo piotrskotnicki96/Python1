@@ -1,0 +1,33 @@
+"""Patch for matcher.py (16/12/2026): Vanguard uses matching.strict_min_issuer automatically.
+
+Problem (fund 2080): 'ARGENTINA BONAR BONDS 4.125% 09/07/2035' matched the SOI line 'Argentine Republic Government
+International Bond 4.13% 9/7/2035' on coupon + date alone (issuer similarity 52) - but it is ANOTHER bond with the same
+coupon and date. Two different securities got the same name and 'Review merged' joined them.
+With strict_min_issuer a coupon+date match whose issuer is too different (score < issuer_min_score, 85) is rejected and the
+cascade goes on (other SOI -> Bloomberg 'Argentina Bonar Bonds' -> PVAL -> rules); the rejected candidate is listed in the
+Comments.  Switch off for Vanguard: "matching": {"strict_min_issuer": false} AND "soi": {"auto_defaults": false}.
+
+    python patch_vanguard_strict.py        (backup matcher.py.bak5; needs the 'strict_min_issuer' option (Lord Abbett version); safe to run twice)
+"""
+import shutil
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1] if len(sys.argv) > 1 else "matcher.py")
+src = p.read_text(encoding="utf-8")
+if "Vanguard: coupon+date with a very different issuer" in src:
+    print("already patched")
+    sys.exit(0)
+if "strict_min_issuer" not in src:
+    print("STOP - this matcher.py has no 'strict_min_issuer' option (older version) - nothing changed")
+    sys.exit(1)
+old = '            nf["append_144a_for"] = []          # Vanguard does not add 144A to names\n'
+new = old + ('        mt_ = out.setdefault("matching", {})\n'
+             '        if not mt_.get("strict_min_issuer"):\n'
+             '            mt_["strict_min_issuer"] = True      # Vanguard: coupon+date with a very different issuer is not a match\n')
+if src.count(old) != 1:
+    print("STOP - matcher.py is not as expected (found %d times), nothing changed:\n%s" % (src.count(old), old))
+    sys.exit(1)
+shutil.copy(p, str(p) + ".bak5")
+p.write_text(src.replace(old, new, 1), encoding="utf-8")
+print("OK - matcher.py patched (backup %s.bak5)" % p.name)

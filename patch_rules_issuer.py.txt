@@ -1,0 +1,42 @@
+"""Patch for matcher.py (16/12/2026) - name built from RULES ('Eurofima 0.0 0.00% 17/4/2026' instead of
+'Eurofima Europaeische Gesellschaft fuer die Finanzierung von Eisenbahnmaterial 0.00% 17/4/2026'):
+
+ 1. clean_issuer_text: a bare coupon number in front of the date ('EUROFIMA 0.0 04/17/2026', 'EUROF 0 07/28/26')
+    is removed together with the date - it stayed in the issuer name ('Eurofima 0.0').
+ 2. IssuerBook.spell (bonds only): when the short Alteryx issuer ('EUROFIMA') is the beginning of exactly ONE
+    issuer spelling in the SOI books of all funds ('EUROFIMA EUROPAEISCHE GESELLSCHAFT ...'), that spelling is used.
+    Two different candidates = no guess (as before).
+
+    python patch_rules_issuer.py          (backup matcher.py.bak3; safe to run twice)
+"""
+import shutil
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1] if len(sys.argv) > 1 else "matcher.py")
+src = p.read_text(encoding="utf-8")
+if "bare coupon before the date" in src:
+    print("already patched")
+    sys.exit(0)
+EDITS = [
+ ('    s = re.sub(r"\\d{1,2}/\\d{1,2}/\\d{2,4}", " ", s)          # dates\n',
+  '    s = re.sub(r"\\s\\d{1,2}(?:\\.\\d+)?\\s+(?=\\d{1,2}/\\d{1,2}/\\d{2,4})", " ", s)   # bare coupon before the date\n'
+  '    s = re.sub(r"\\d{1,2}/\\d{1,2}/\\d{2,4}", " ", s)          # dates\n'),
+ ('        return best if best_sc >= min_score else None\n',
+  '        if best_sc >= min_score:\n'
+  '            return best\n'
+  '        if kind == "Debt" and len(issuer_norm) >= 6:      # short issuer = beginning of ONE longer SOI spelling\n'
+  '            pre = {iss for (t, n), iss in self.items.items() if t == kind and n.startswith(issuer_norm + " ")}\n'
+  '            if len(pre) == 1:\n'
+  '                return next(iter(pre))\n'
+  '        return None\n'),
+]
+for old, new in EDITS:
+    if src.count(old) != 1:
+        print("STOP - matcher.py is not as expected (found %d times), nothing changed:\n%s" % (src.count(old), old[:100]))
+        sys.exit(1)
+for old, new in EDITS:
+    src = src.replace(old, new, 1)
+shutil.copy(p, str(p) + ".bak3")
+p.write_text(src, encoding="utf-8")
+print("OK - matcher.py patched (backup %s.bak3)" % p.name)

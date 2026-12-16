@@ -1,0 +1,38 @@
+"""Patch for matcher.py (16/12/2026): names built from RULES on Vanguard no longer carry the series / tenor of the Alteryx
+description ('Enel SPA Ser 6.5y 0.00% Perpetual' -> 'Enel SPA 0.00% Perpetual').
+
+  name_format.strip_series  - removes 'SER <code>' / 'SERIES <code>' and tenor tokens like '6.5Y', '3Y' from the issuer text
+                              (also used for matching the issuer against the SOI). Automatic for Vanguard, off elsewhere.
+
+    python patch_strip_series.py          (backup matcher.py.bak4; needs patch_vanguard_feedback.py first; safe to run twice)
+"""
+import shutil
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1] if len(sys.argv) > 1 else "matcher.py")
+src = p.read_text(encoding="utf-8")
+if "strip_series" in src:
+    print("already patched")
+    sys.exit(0)
+EDITS = [
+ ('        "abbrev_dots": [],\n',
+  '        "abbrev_dots": [],\n        "strip_series": False,          # drop \'SER x\' / \'6.5Y\' from the issuer text (automatic for Vanguard)\n'),
+ ('            nf["abbrev_dots"] = ["Inc", "Corp", "Co", "Ltd"]     # Vanguard: Inc. Corp. Co., Ltd.\n',
+  '            nf["abbrev_dots"] = ["Inc", "Corp", "Co", "Ltd"]     # Vanguard: Inc. Corp. Co., Ltd.\n'
+  '            nf["strip_series"] = True                            # Vanguard: no series / tenor in rule names\n'),
+ ('    s = re.sub(r"\\d+(\\.\\d+)?%", " ", s)                       # \'5.125%\'\n',
+  '    s = re.sub(r"\\d+(\\.\\d+)?%", " ", s)                       # \'5.125%\'\n'
+  '    if cfg["name_format"].get("strip_series"):\n'
+  '        s = re.sub(r"\\bSER(?:IES)?\\.?\\s+[A-Z0-9][A-Z0-9.\\-]*(?=\\s|$)", " ", s, flags=re.I)   # SER 6.5Y, SER G, SERIES 2\n'
+  '        s = re.sub(r"(?<![\\w.])\\d+(?:\\.\\d+)?\\s?Y\\b", " ", s, flags=re.I)                    # 6.5Y, 3Y\n'),
+]
+for old, new in EDITS:
+    if src.count(old) != 1:
+        print("STOP - matcher.py is not as expected (found %d times), nothing changed:\n%s" % (src.count(old), old[:100]))
+        sys.exit(1)
+for old, new in EDITS:
+    src = src.replace(old, new, 1)
+shutil.copy(p, str(p) + ".bak4")
+p.write_text(src, encoding="utf-8")
+print("OK - matcher.py patched (backup %s.bak4)" % p.name)
