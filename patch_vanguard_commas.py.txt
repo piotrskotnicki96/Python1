@@ -1,0 +1,66 @@
+"""Patch (Vanguard, 16/12/2026) - two small fixes. Run in the folder with matcher.py and soi_vanguard_parser.py:
+
+    python patch_vanguard_commas.py            (backups: matcher.py.bak2, soi_vanguard_parser.py.bak2; safe to run twice)
+
+ 1. matcher.py: a comma before "Inc." in every Vanguard final name ("Solstice Advanced Materials Inc." ->
+    "Solstice Advanced Materials, Inc."); name_format.comma_before_inc, automatic for Vanguard. Needs patch_vanguard_feedback.py first.
+ 2. soi_vanguard_parser.py: a name wrapped after a hyphen is glued WITHOUT a space
+    ("Rueckversicherungs-" + "Gesellschaft" -> "Rueckversicherungs-Gesellschaft"; " - Class A" with a space stays).
+"""
+import re
+import shutil
+import sys
+from pathlib import Path
+
+
+def patch(path, edits, marker):
+    p = Path(path)
+    if not p.exists():
+        print(f"{p.name}: not found here - skipped")
+        return
+    src = p.read_text(encoding="utf-8")
+    if marker in src:
+        print(f"{p.name}: already patched")
+        return
+    for old, new in edits:
+        if src.count(old) != 1:
+            print(f"{p.name}: STOP - not as expected (found {src.count(old)}x), nothing changed:\n{old[:110]}")
+            return
+    for old, new in edits:
+        src = src.replace(old, new, 1)
+    shutil.copy(p, str(p) + ".bak2")
+    p.write_text(src, encoding="utf-8")
+    print(f"{p.name}: OK (backup {p.name}.bak2)")
+
+
+patch("matcher.py", [
+    ('        "abbrev_dots": [],\n', '        "abbrev_dots": [],\n        "comma_before_inc": False,      # "Acme Inc." -> "Acme, Inc." (automatic for Vanguard)\n'),
+    ('            nf["abbrev_dots"] = ["Inc", "Corp", "Co", "Ltd"]     # Vanguard: Inc. Corp. Co., Ltd.\n',
+     '            nf["abbrev_dots"] = ["Inc", "Corp", "Co", "Ltd"]     # Vanguard: Inc. Corp. Co., Ltd.\n'
+     '            nf["comma_before_inc"] = True                        # Vanguard: always a comma before Inc.\n'),
+    ('    return add_abbrev_dots(out, nf.get("abbrev_dots"))\n',
+     '    out = add_abbrev_dots(out, nf.get("abbrev_dots"))\n'
+     '    if nf.get("comma_before_inc"):\n'
+     '        out = re.sub(r"(?<=[^\\s,])\\s+(Inc\\.)(?![\\w])", r", \\1", out, flags=re.I)\n'
+     '    return out\n'),
+], "comma_before_inc")
+
+patch("soi_vanguard_parser.py", [
+    ('                    name = " ".join(buffer + ([name_part] if name_part else [])).strip()\n',
+     '                    name = _join_name(buffer + ([name_part] if name_part else []))\n'),
+    ('def parse_fund(pdf, fund, pages, state_rows, suspicious, checks):',
+     'def _join_name(parts):\n'
+     '    """Lines of one name glued with a space; a line ending with a hyphen right after a letter (\'Rueckversicherungs-\')\n'
+     '    continues without one. \' - \' (class / suffix separator, space before the hyphen) keeps its space."""\n'
+     '    out = ""\n'
+     '    for p in parts:\n'
+     '        p = (p or "").strip()\n'
+     '        if not p:\n'
+     '            continue\n'
+     '        if out and re.search(r"[^\\W\\d_]-$", out):\n'
+     '            out += p\n'
+     '        else:\n'
+     '            out = (out + " " + p).strip()\n'
+     '    return out\n\n\n'
+     'def parse_fund(pdf, fund, pages, state_rows, suspicious, checks):'),
+], "def _join_name")
