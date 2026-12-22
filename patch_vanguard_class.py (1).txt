@@ -1,0 +1,40 @@
+"""Patch 22/12/2026 (matcher.py): Vanguard - klasa akcji z opisu Alteryxa trafia do nazwy, gdy nazwa NIE pochodzi z SOI.
+Przyklady: "GIRSIM ELEKTRIK ... AS CLASS B", "TAYHO ... CO LTD - A", "CHINA CONSTRUCTION BANK CORP - H"
+-> nazwa z Bloomberga / PVAL / reguł dostaje " Class B" / " Class A" / " Class H" (nic nie dubluje, jesli klasa juz jest w nazwie).
+Nazwy z SOI, HE i mappingu zostaja bez zmian (SOI jest dla nich zrodlem prawdy).
+
+Automatycznie tylko dla Vanguarda (soi.layout = vanguard); inni klienci bez zmian.
+Wylaczenie: w profilu name_format.class_from_alteryx = false.
+
+    python patch_vanguard_class.py          (backup matcher.py.bak8; mozna 2x)
+"""
+import shutil
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1] if len(sys.argv) > 1 else "matcher.py")
+src = p.read_text(encoding="utf-8")
+if "class_nonsoi_only" in src:
+    print("already patched")
+    sys.exit(0)
+EDITS = [
+ ('            nf["append_144a_for"] = []          # Vanguard does not add 144A to names\n',
+  '            nf["append_144a_for"] = []          # Vanguard does not add 144A to names\n'
+  '        if nf.get("class_from_alteryx") == dn.get("class_from_alteryx"):\n'
+  '            nf["class_from_alteryx"] = True      # "... CLASS B" / "... - H" in Alteryx -> Class B / Class H\n'
+  '            nf["class_nonsoi_only"] = True       # ... but only for names that do not come from the SOI / HE / mapping\n'),
+ ('        styled, cls_note = add_class_from_alteryx(styled, row["description"], row["_kind"], cfg)\n',
+  '        if (cfg.get("name_format") or {}).get("class_nonsoi_only") and res["src"] in ("SOI_CY", "SOI_PY", "SOI_ALL", "HE", "MAPPING"):\n'
+  '            cls_note = ""\n'
+  '        else:\n'
+  '            styled, cls_note = add_class_from_alteryx(styled, row["description"], row["_kind"], cfg)\n'),
+]
+for old, new in EDITS:
+    if src.count(old) != 1:
+        print("STOP - matcher.py nie jest taki jak trzeba (kotwica %d razy), nic nie zmieniono:\n%s" % (src.count(old), old[:100]))
+        sys.exit(1)
+shutil.copy(p, str(p) + ".bak8")
+for old, new in EDITS:
+    src = src.replace(old, new, 1)
+p.write_text(src, encoding="utf-8")
+print("OK - matcher.py patched (backup %s.bak8)" % p.name)
