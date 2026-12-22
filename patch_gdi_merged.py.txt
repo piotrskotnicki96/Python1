@@ -1,0 +1,34 @@
+"""Patch for gdi_export.py: Step 3b reads the sheet 'Review merged' when the Review file has one (otherwise 'Review'),
+and a name that still contains [NAME?] blocks the export like [COUPON?] / [DATE?].
+
+    python patch_gdi_merged.py            (patches gdi_export.py in this folder; makes gdi_export.py.bak first)
+Safe to run twice."""
+import shutil
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1] if len(sys.argv) > 1 else "gdi_export.py")
+src = path.read_text(encoding="utf-8")
+if "Review merged" in src:
+    print("gdi_export.py is already patched - nothing to do")
+    sys.exit(0)
+EDITS = [
+ ('BLOCKING_MARKERS = ["[COUPON?]", "[DATE?]", "[FUND NAME?"]',
+  'BLOCKING_MARKERS = ["[COUPON?]", "[DATE?]", "[FUND NAME?", "[NAME?]"]'),
+ ('    rv = pd.read_excel(review_path, sheet_name="Review", dtype={"Fund Id": str})\n',
+  '    xl = pd.ExcelFile(review_path)\n'
+  '    sheet = "Review merged" if "Review merged" in xl.sheet_names else "Review"      # merged list when the file has one\n'
+  '    rv = pd.read_excel(xl, sheet_name=sheet, dtype={"Fund Id": str})\n'
+  '    rv.attrs["sheet"] = sheet\n'),
+ ('    rv = _rows_from_review(review_path)\n    out_path = Path(out_path)\n',
+  '    rv = _rows_from_review(review_path)\n    log(f"  source sheet: {rv.attrs.get(\'sheet\')} ({len(rv)} rows)")\n    out_path = Path(out_path)\n'),
+]
+for old, new in EDITS:
+    if src.count(old) != 1:
+        print("STOP - gdi_export.py is not as expected (found %d times), nothing changed:\n%s" % (src.count(old), old[:100]))
+        sys.exit(1)
+for old, new in EDITS:
+    src = src.replace(old, new, 1)
+shutil.copy(path, str(path) + ".bak")
+path.write_text(src, encoding="utf-8")
+print("OK - gdi_export.py patched (backup: %s.bak)" % path.name)
