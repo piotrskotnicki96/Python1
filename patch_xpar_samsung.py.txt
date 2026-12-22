@@ -1,0 +1,73 @@
+"""Patch 16/12/2026 (dziala na matcher.py I soi_vanguard_parser.py w jednym folderze; backupy .bak6):
+
+ A. soi_vanguard_parser.py: oznaczenie gieldy w nawiasie ("(XPAR)") bylo traktowane jak naglowek kolumny
+    ([^)]{1,4} lapalo 4 litery) i znikalo z nazwy -> "Air Liquide SA" zamiast "Air Liquide SA (XPAR)".
+    Teraz: nawias z litera nie jest naglowkiem; samotna linia "(XPAR)" tuz po linii z liczbami jest doklejana
+    do nazwy tej pozycji.
+ B. matcher.py norm(): "(XPAR)" / "(XLON)" ... (X + 3 litery) jest pomijane przy porownywaniu nazw, zeby
+    "AIR LIQUIDE SA" z Alteryxa nadal pasowalo do "Air Liquide SA (XPAR)" z SOI (nazwa publikowana zostaje z XPAR).
+ C. matcher.py match_equity (metoda "core"): jesli w SOI jest TYLKO linia z oznaczeniem (Preference/ADR/GDR)
+    a papier z Alteryxa/Bloomberga jest zwykly (znamy klase i sie nie zgadza) -> ta linia NIE jest dopasowana
+    (Samsung zwykly nie dostaje juz "Preference Shares"; kaskada idzie dalej: SOI PY, Bloomberg...).
+    Gdy klasy nie znamy - jak dotad (YELLOW z komentarzem).
+
+    python patch_xpar_samsung.py            (w folderze z plikami .py; mozna odpalic 2x)
+"""
+import shutil
+import sys
+from pathlib import Path
+
+HERE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+
+EDITS = {
+ "soi_vanguard_parser.py": [
+  ('|\\([^)]{1,4}\\)|[A-Z]{3}(?= \\()', '|\\([^)A-Za-z]{1,4}\\)|[A-Z]{3}(?= \\()'),
+  ('        for ri, region in enumerate(regions):\n            for txt, _top in _lines(region):\n',
+   '        for ri, region in enumerate(regions):\n            last = None      # row emitted by the previous line (for a lone "(XPAR)" line below it)\n'
+   '            for txt, _top in _lines(region):\n'
+   '                prev_last, last = last, None\n'
+   '                if prev_last is not None and re.fullmatch(r"\\(X[A-Z]{3}\\)", txt):\n'
+   '                    prev_last["Issuer"] = f\'{prev_last["Issuer"]} {txt}\'\n'
+   '                    prev_last["Name_publication"] = f\'{prev_last["Name_publication"]} {txt}\'\n'
+   '                    last = prev_last\n'
+   '                    continue\n'),
+  ('                    state_rows.append(row)\n', '                    state_rows.append(row)\n                    last = row\n'),
+ ],
+ "matcher.py": [
+  ('    s = str(text or "").upper()\n    s = TRAIL_RE.sub("", s)\n',
+   '    s = str(text or "").upper()\n    s = re.sub(r"\\(X[A-Z]{3}\\)", " ", s)        # exchange tag (XPAR) - not part of the name\n    s = TRAIL_RE.sub("", s)\n'),
+  ('        if len(core) == 1:\n            return core.iloc[0], 97, 1, "core"\n',
+   '        if len(core) == 1:\n'
+   '            if desig is not None and _share_tokens(core.iloc[0]["_n"]) != desig:\n'
+   '                return None      # only a Preference/ADR/GDR line in this SOI, but the security is of another class\n'
+   '            return core.iloc[0], 97, 1, "core"\n'),
+ ],
+}
+plan = []
+for fn, edits in EDITS.items():
+    p = HERE / fn
+    if not p.exists():
+        print("STOP - brak pliku", p)
+        sys.exit(1)
+    src = p.read_text(encoding="utf-8")
+    todo = []
+    for old, new in edits:
+        if new in src:
+            continue
+        if src.count(old) != 1:
+            print("STOP - %s nie jest taki jak trzeba (kotwica znaleziona %d razy), nic nie zmieniono:\n%s" % (fn, src.count(old), old[:90]))
+            sys.exit(1)
+        todo.append((old, new))
+    plan.append((p, src, todo))
+changed = 0
+for p, src, todo in plan:
+    if not todo:
+        continue
+    shutil.copy(p, str(p) + ".bak6")
+    for old, new in todo:
+        src = src.replace(old, new, 1)
+    p.write_text(src, encoding="utf-8")
+    changed += 1
+    print("OK -", p.name, "(backup %s.bak6)" % p.name)
+if not changed:
+    print("already patched")
