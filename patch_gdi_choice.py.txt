@@ -1,0 +1,78 @@
+"""Patch 22/12/2026: przy "3b. GDI" launcher pyta, z ktorego arkusza brac dane: Review merged czy Review.
+(pytanie pojawia sie tylko gdy plik ma arkusz "Review merged"; Tak = merged, Nie = Review, Anuluj = stop)
+
+Wymaga wczesniej: patch_gdi_merged.py (i opcjonalnie patch_gdi_drop.py).
+    python patch_gdi_choice.py          (w folderze z launcher.py i gdi_export.py; backupy .bak7; mozna 2x)
+Uwaga: Word (step_word) nadal czyta tylko arkusz Review.
+"""
+import shutil
+import sys
+from pathlib import Path
+
+HERE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+METHOD = '''    def _ask_gdi_sheet(self, review_path):
+        """Review file with a 'Review merged' sheet: ask which list feeds the GDI. Returns the sheet name or 'CANCEL'."""
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(review_path, read_only=True)
+            names = list(wb.sheetnames)
+            wb.close()
+        except Exception:      # noqa: BLE001 - the export reports a broken file itself
+            return None
+        if "Review merged" not in names:
+            return "Review"
+        ans = messagebox.askyesnocancel(
+            "GDI - which list?",
+            "YES = 'Review merged' (merged IDs, re-ranked; DROPPED lines are skipped)\\n"
+            "NO = 'Review' (Alteryx list, no merge)\\nCANCEL = stop")
+        if ans is None:
+            return "CANCEL"
+        return "Review merged" if ans else "Review"
+
+    def step_gdi(self, snap, review_path, sheet=None):
+'''
+EDITS = {
+ "gdi_export.py": [
+  ("def _rows_from_review(review_path):\n", "def _rows_from_review(review_path, sheet_choice=None):\n"),
+  ('    sheet = "Review merged" if "Review merged" in xl.sheet_names else "Review"      # merged list when the file has one\n',
+   '    sheet = sheet_choice or ("Review merged" if "Review merged" in xl.sheet_names else "Review")\n'
+   '    if sheet not in xl.sheet_names:\n'
+   '        raise ValueError(f"{Path(review_path).name}: no sheet \'{sheet}\'")\n'),
+  ("def export_gdi(review_path, template_path, out_path, period, profile_gdi=None, log=print):\n",
+   "def export_gdi(review_path, template_path, out_path, period, profile_gdi=None, log=print, sheet=None):\n"),
+  ("    rv = _rows_from_review(review_path)\n", "    rv = _rows_from_review(review_path, sheet)\n"),
+ ],
+ "launcher.py": [
+  ("            self._run(lambda snap: self.step_gdi(snap, p))\n",
+   "            sheet = self._ask_gdi_sheet(p)\n            if sheet == \"CANCEL\":\n                return\n"
+   "            self._run(lambda snap: self.step_gdi(snap, p, sheet))\n"),
+  ("    def step_gdi(self, snap, review_path):\n", METHOD),
+  ('gdi_export.export_gdi(review_path, tpl, target, snap["period"], gcfg, log=self._log)',
+   'gdi_export.export_gdi(review_path, tpl, target, snap["period"], gcfg, log=self._log, sheet=sheet)'),
+ ],
+}
+plan = []
+for fn, edits in EDITS.items():
+    p = HERE / fn
+    if not p.exists():
+        print("STOP - brak pliku", p); sys.exit(1)
+    src = p.read_text(encoding="utf-8")
+    if "sheet_choice" in src or "_ask_gdi_sheet" in src:
+        plan.append((p, src, [])); continue
+    for old, new in edits:
+        if src.count(old) != 1:
+            print("STOP - %s: kotwica znaleziona %d razy (czy byl patch_gdi_merged?), nic nie zmieniono:\n%s" % (fn, src.count(old), old[:90]))
+            sys.exit(1)
+    plan.append((p, src, edits))
+done = 0
+for p, src, edits in plan:
+    if not edits:
+        continue
+    shutil.copy(p, str(p) + ".bak7")
+    for old, new in edits:
+        src = src.replace(old, new, 1)
+    p.write_text(src, encoding="utf-8")
+    done += 1
+    print("OK -", p.name, "(backup %s.bak7)" % p.name)
+if not done:
+    print("already patched")
