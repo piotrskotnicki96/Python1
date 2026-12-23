@@ -1,0 +1,25 @@
+"""Patch 23/12/2026 (matcher.py): wiersze "T/L ..." nazwane z Bloomberga / PVAL / regul dostaja na koncu " Term Loan"
+(gdy profil ma name_format.tl_term_loan = true, czyli Lord Abbett). To samo co patch z 30/11 - jesli juz jest, nic nie robi.
+    python patch_term_loan.py matcher.py        (backup matcher.py.bak19; mozna 2x)"""
+import shutil
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1] if len(sys.argv) > 1 else "matcher.py")
+src = p.read_text(encoding="utf-8")
+if "tl_term_loan" in src:
+    print("already patched - ta czesc juz byla, problem byl w profilu")
+    sys.exit(0)
+old = '        if cls_note:\n            res["note"] = (res["note"] + "; " if res["note"] else "") + cls_note\n'
+new = ('        if (cfg.get("name_format") or {}).get("tl_term_loan") and styled \\\n'
+       '                and re.match(r"\\s*T/L\\b", str(row["description"]), re.I) \\\n'
+       '                and res["src"] not in ("SOI_CY", "SOI_PY", "SOI_ALL", "HE", "MAPPING") \\\n'
+       '                and "term loan" not in str(styled).lower():\n'
+       '            styled = f"{str(styled).rstrip()} Term Loan"\n'
+       '            res["note"] = (res["note"] + "; " if res["note"] else "") + "\'Term Loan\' added (T/L in Alteryx) - check the tranche"\n' + old)
+if src.count(old) != 1:
+    print("STOP - matcher.py nie jest taki jak trzeba (kotwica %d razy), nic nie zmieniono" % src.count(old))
+    sys.exit(1)
+shutil.copy(p, str(p) + ".bak19")
+p.write_text(src.replace(old, new, 1), encoding="utf-8")
+print("OK - matcher.py patched (backup %s.bak19)" % p.name)
