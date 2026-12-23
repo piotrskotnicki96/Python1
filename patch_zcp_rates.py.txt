@@ -1,0 +1,54 @@
+"""Patch 23/12/2026: stawki ZCP dla Lorda (matcher.py + word_builder.py). Wymaga pliku zcp_rates.py w tym samym folderze.
+Dziala tylko dla soi.layout = lord_abbett. Trade Journal (ptaszek w launcherze) sluzy wtedy TYLKO do stawek, bez merge'a.
+    python patch_zcp_rates.py          (w folderze z plikami .py; backupy .bak18; mozna 2x)"""
+import re
+import shutil
+import sys
+from pathlib import Path
+
+H = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+for f in ("matcher.py", "word_builder.py", "zcp_rates.py", "tj_check.py"):
+    if not (H / f).exists():
+        print("STOP - brak pliku", f)
+        sys.exit(1)
+E = {
+ "matcher.py": [
+  (r'^    cfg = merge_profile\(profile\)\n(?=    _nf = cfg)',
+   '    cfg = merge_profile(profile)\n    rate_tj, soi_names_ = None, []\n'
+   '    if (cfg.get("soi") or {}).get("layout") == "lord_abbett":      # Trade Journal = ZCP interest rates only, no merge\n'
+   '        rate_tj, tj_path = tj_path, None\n'),
+  (r'^        out_rows\.append\(\{\n',
+   '        soi_names_.append(res["name"] if res["src"] in ("SOI_CY", "SOI_PY", "SOI_ALL") else "")\n        out_rows.append({\n'),
+  (r'^    write_review\(rv,',
+   '    if (cfg.get("soi") or {}).get("layout") == "lord_abbett":\n'
+   '        try:\n            import zcp_rates\n            rv = zcp_rates.apply(rv, soi_names_, rate_tj, log)\n'
+   '        except Exception as e:  # noqa: BLE001 - the Review must still be written\n'
+   '            log(f"WARNING: ZCP interest rates skipped ({e})")\n    write_review(rv,'),
+ ],
+ "word_builder.py": [
+  (r'^    v = to_num\(c\)\n(?=    if v is None:\n        return ""\n    t = f"\{Decimal)',
+   '    if isinstance(c, str):      # Review column Interest Rate: "3.951%" / "ZCP" / "TBD"\n'
+   '        c = c.strip().upper()\n        if c in ("ZCP", "TBD"):\n            return c\n        c = c.rstrip("%")\n    v = to_num(c)\n'),
+  (r'"rate": r\.get\("Coupon"\),',
+   '"rate": r.get("Coupon") if _isna(r.get("Interest Rate")) or not str(r.get("Interest Rate")).strip() else r.get("Interest Rate"),'),
+ ]}
+plan = []
+for fn, ed in E.items():
+    src = (H / fn).read_text(encoding="utf-8")
+    if ("zcp_rates" if fn == "matcher.py" else "Review column Interest Rate") in src:
+        print("already patched:", fn)
+        continue
+    if fn == "matcher.py" and not re.search(r"def run_matching\([^)]*tj_path=", src):
+        print("STOP - ten matcher.py nie przyjmuje Trade Journala (za stara wersja), nic nie zmieniono")
+        sys.exit(1)
+    for pat, new in ed:
+        n = len(re.findall(pat, src, re.M))
+        if n != 1:
+            print("STOP - %s nie jest taki jak trzeba (kotwica %d razy), nic nie zmieniono:\n%s" % (fn, n, pat))
+            sys.exit(1)
+        src = re.sub(pat, lambda _: new, src, flags=re.M)
+    plan.append((fn, src))
+for fn, src in plan:
+    shutil.copy(H / fn, str(H / fn) + ".bak18")
+    (H / fn).write_text(src, encoding="utf-8")
+    print("OK -", fn, "(backup %s.bak18)" % fn)

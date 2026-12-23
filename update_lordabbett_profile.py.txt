@@ -1,0 +1,44 @@
+"""Lord Abbett 23/12/2026: aktualizuje profile.json (backup profile.json.bak; mozna odpalic 2x). Innych klientow nie rusza.
+    python update_lordabbett_profile.py "clients\\Lord Abbett\\profile.json"      """
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+pr = json.loads(p.read_text(encoding="utf-8"))
+nf = pr.setdefault("name_format", {})
+rep = nf.setdefault("replacements", [])
+if (pr.get("soi") or {}).get("layout") != "lord_abbett":
+    print("STOP - to nie jest profil Lord Abbett, nic nie zmieniono")
+    sys.exit(1)
+before = json.dumps(pr, ensure_ascii=False)
+# 1. stare reguly, ktore wycinaly 'PIK' i 'Discount' z 'Discount Notes'
+for r in [r for r in rep if r[1] == "" and "PIK" in r[0]]:
+    print("usunieta regula:", r[0])
+    rep.remove(r)
+DISC = [[r"\bDisc(?:ount)?\s+Notes?\b", "Discount Notes"], [r"\s+Discount Commercial Paper\b", ""],
+        [r"\s+Disc(?:\s+\d{1,2})?(?:\s+Commercial Paper)?(?=\s|$)", ""]]
+for r in [r for r in rep if "Disc" in r[0] and r not in DISC]:
+    print("usunieta regula:", r[0])
+    rep.remove(r)
+# 2. pisownia emitentow (reguly, nie mapping: commercial paper ma co emisje nowe ID)
+NEW = [[r"\bAutonation\b", "AutoNation"], [r"^E[nv]ergy Mo West\b.*$", "Evergy Missouri West, Inc."],
+       [r"^Targa Res$", "Targa Resources Partners LP/Targa Resources Partners Finance Corp."],
+       [r"^Office Cherifien\b.*$", "OCP SA"], [r"^Export Finance & Insurance\b", "Export Finance and Insurance"]]
+have = [r[0] for r in rep]
+for r in reversed(DISC + NEW):
+    if r[0] not in have:
+        rep.insert(0, r)
+        print("dodana regula:", r[0], "->", r[1])
+# 3. TIPS
+for m in (nf.get("treasury") or {}).get("map", []):
+    if re.search(m[0], "TIPS"):
+        m[1] = "U.S. Treasury Inflation Indexed Bonds"
+if json.dumps(pr, ensure_ascii=False) == before:
+    print("already updated")
+    sys.exit(0)
+shutil.copy(p, str(p) + ".bak")
+p.write_text(json.dumps(pr, indent=2, ensure_ascii=False), encoding="utf-8")
+print("OK - profil zapisany (backup %s.bak)" % p.name)
