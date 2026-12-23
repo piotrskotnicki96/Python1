@@ -1,0 +1,79 @@
+"""Patch v3 23/12/2026 (matcher.py) - v3: zawsze liczba pojedyncza (Note, nie Notes); TIPS bez danych w Bloombergu = YELLOW. v2: takze TIPS ("US Treasury Inflation Indexed Bonds"); dziala tez na pliku z v1.
+: US Treasury Note / Bond / Bill zawsze wg Bloomberga (kolumna SECURITY_TYP2).
+Dotad Bloomberg decydowal tylko, gdy nazwa byla BUDOWANA z Bloomberga. Teraz tez nazwa z SOI / innego funduszu / HE / reguł:
+jesli zaczyna sie od "US Treasury Note|Bond|Bill", a Bloomberg (po Asset ID) mowi inaczej -> slowo jest poprawiane,
+wiersz dostaje komentarz "US Treasury type corrected ..." i status minimum YELLOW (zeby to bylo widac).
+Dziala tylko gdy wlaczona jest regula treasury (automatycznie dla Vanguarda: soi.layout = vanguard).
+
+    python patch_treasury_type.py matcher.py        (backup matcher.py.bak10; mozna 2x)
+"""
+import shutil
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1] if len(sys.argv) > 1 else "matcher.py")
+src = p.read_text(encoding="utf-8")
+if "# v3 TIPS singular" in src:
+    print("already patched (v3)")
+    sys.exit(0)
+FUNC = '''def fix_treasury_type(styled, row, externals, cfg):
+    """US Treasury Note / Bond / Bill from Bloomberg SECURITY_TYP2 (by Asset ID), whatever the source of the name was;
+    also 'US Treasury Inflation Indexed Bonds' (TIPS). The note always uses the singular (Note, not Notes). Returns (name, note or '')."""
+    # v3 TIPS singular
+    tr = (cfg.get("name_format") or {}).get("treasury") or {}
+    if not tr.get("enabled") or row["_kind"] != "Debt" or not isinstance(styled, str):
+        return styled, ""
+    m = re.match(r"^(US Treasury (?:Inflation\\W+(?:Indexed|Linked|Protected)\\s+)?)(Notes?/Bonds?|Note|Bond|Bill)(s?)\\b(.*)$",
+                 styled, re.S | re.I)
+    if not m:
+        return styled, ""
+    single = f"{m.group(1)}{m.group(2)}{m.group(4)}"
+    for ext in externals or ():
+        if ext.label != "BLOOMBERG":
+            continue
+        rec = ext.by_id(row)
+        if rec is None:
+            continue
+        v = str((rec.get("_po") or {}).get("SECURITY_TYP2", "")).strip()
+        t = re.search(r"\\b(NOTE|BOND|BILL)S?\\b", v, re.I)
+        if not t:
+            continue
+        new = t.group(1).capitalize()
+        if new.lower() == m.group(2).lower():
+            return single, ""
+        return (f"{m.group(1)}{new}{m.group(4)}",
+                f"US Treasury type corrected {m.group(2)} -> {new} (Bloomberg Security_Typ2 = '{v}')")
+    if m.group(1).strip().lower() != "us treasury":      # TIPS: the SOI says 'Bonds' for all of them
+        return single, "US Treasury inflation indexed: Note/Bond not confirmed (no Security_Typ2 in Bloomberg for this ID) - check"
+    return single, ""
+
+
+'''
+EDITS = [
+ ("def run_matching(alteryx_folder,", FUNC + "def run_matching(alteryx_folder,"),
+ ('        if cls_note:\n            res["note"] = (res["note"] + "; " if res["note"] else "") + cls_note\n',
+  '        if cls_note:\n            res["note"] = (res["note"] + "; " if res["note"] else "") + cls_note\n'
+  '        styled, tr_note = fix_treasury_type(styled, row, externals, cfg)\n'
+  '        if tr_note:\n'
+  '            res["note"] = (res["note"] + "; " if res["note"] else "") + tr_note\n'
+  '            if res["status"] == GREEN:\n'
+  '                res["status"] = YELLOW\n'),
+]
+if "def fix_treasury_type" in src:      # wersja 1 juz jest: podmieniamy tylko te funkcje
+    a, b = src.index("def fix_treasury_type"), src.index("def run_matching(")
+    if not 0 < b - a < 4000:
+        print("STOP - funkcja fix_treasury_type nie stoi tuz przed run_matching, nic nie zmieniono")
+        sys.exit(1)
+    shutil.copy(p, str(p) + ".bak13")
+    p.write_text(src[:a] + FUNC + src[b:], encoding="utf-8")
+    print("OK - starsza wersja zamieniona na v3 (backup %s.bak13)" % p.name)
+    sys.exit(0)
+for old, new in EDITS:
+    if src.count(old) != 1:
+        print("STOP - matcher.py nie jest taki jak trzeba (kotwica %d razy), nic nie zmieniono:\n%s" % (src.count(old), old[:90]))
+        sys.exit(1)
+shutil.copy(p, str(p) + ".bak10")
+for old, new in EDITS:
+    src = src.replace(old, new, 1)
+p.write_text(src, encoding="utf-8")
+print("OK - matcher.py patched (backup %s.bak10)" % p.name)
