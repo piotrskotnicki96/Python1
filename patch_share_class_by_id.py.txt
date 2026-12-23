@@ -1,0 +1,26 @@
+"""Patch 23/12/2026 (matcher.py): klasa akcji (Preference / ADR / GDR) z Bloomberga TYLKO po Asset ID.
+Dotad, gdy ID nie bylo w Bloombergu, klasa byla brana z innego papieru o tej samej nazwie: Samsung 6771720 (zwykle)
+dostawal klase z 6773812 (preferencja) i nazwe "- Preference Shares" ze statusem GREEN.
+Teraz bez ID w Bloombergu klasa jest nieznana: zwykla linia z SOI + YELLOW do sprawdzenia.
+    python patch_share_class_by_id.py matcher.py        (backup matcher.py.bak15; mozna 2x)"""
+import shutil
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1] if len(sys.argv) > 1 else "matcher.py")
+src = p.read_text(encoding="utf-8")
+if "share class only by Asset ID" in src:
+    print("already patched")
+    sys.exit(0)
+a = src.find("def _row_desig(")
+b = src.find("\ndef ", a + 1)
+old = "        hit = ext.lookup(row, cfg)\n"
+if a < 0 or b < 0 or src[a:b].count(old) != 1:
+    print("STOP - _row_desig wyglada inaczej niz trzeba, nic nie zmieniono. Zrob zdjecie tej funkcji:")
+    print(src[a:b] if a >= 0 else "(brak funkcji _row_desig)")
+    sys.exit(1)
+new = ("        rec_ = ext.by_id(row)      # share class only by Asset ID: a name match may be the preference line\n"
+       "        hit = None if rec_ is None else (rec_, \"Asset ID\")\n")
+shutil.copy(p, str(p) + ".bak15")
+p.write_text(src[:a] + src[a:b].replace(old, new) + src[b:], encoding="utf-8")
+print("OK - matcher.py patched (backup %s.bak15)" % p.name)
