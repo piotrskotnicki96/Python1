@@ -1,0 +1,73 @@
+"""Patch v2 28/12/2026 (launcher.py + matcher.py; dziala tez, gdy v1 juz byl): pole HE znika u WSZYSTKICH klientow,
+a zapisana sciezka HE nie jest uzywana. Lord Abbett ma w tym miejscu pole "WSO EIBC reports". Puste pole = folder clients\\Lord Abbett\\WSO.
+Wymaga wczesniej: patch_wso.py oraz NOWEGO wso.py.
+    python patch_launcher_wso.py          (backupy .bak21 / .bak22; mozna 2x)"""
+import shutil
+import sys
+from pathlib import Path
+
+H = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+SHOW = '''        self._show_client_rows(client)
+
+    def _show_client_rows(self, client):
+        """The HE field is not used any more (hidden for every client). WSO: Lord Abbett only."""
+        lord = False
+        try:
+            path = self.clients.get(client)
+            if path:
+                prof = json.loads(Path(path).read_text(encoding="utf-8"))
+                lord = (prof.get("soi") or {}).get("layout") == "lord_abbett"
+        except (OSError, ValueError):
+            pass
+        for key, visible in (("he", False), ("wso", lord)):
+            for w in self._rows.get(key, []):
+                w.grid() if visible else w.grid_remove()
+'''
+EDITS = {
+ "launcher.py": [
+  ('"pval", "he",', '"pval", "he", "wso",', 0),
+  ('        ("he", "HE', '        ("wso", "WSO EIBC reports (folder / file)", "xlsx"),\n', -1),
+  ("        # --- workflow\n", "        self._rows = {f[0]: c2.grid_slaves(row=n) for n, f in enumerate(self.FIELDS)}\n", -1),
+  ("        self._active_client = client\n", SHOW, 1),
+  ('        target = out / f"Review_{', '        externals.pop("HE", None)      # HE is not used any more; an old saved path must not come back\n'
+   '        if (prof.get("soi") or {}).get("layout") == "lord_abbett":\n            prof["wso_path"] = snap.get("wso") or ""\n', -1),
+ ],
+ "matcher.py": [
+  ('wso_dir=Path(mappings_path).parent / "WSO" if mappings_path else None',
+   'wso_dir=profile.get("wso_path") or (Path(mappings_path).parent / "WSO" if mappings_path else None)', 0),
+ ],
+}
+V1 = [      # launcher.py with the first version of this patch
+  ('"""Lord Abbett: the WSO field instead of the HE field. Other clients: HE as before."""',
+   '"""The HE field is not used any more (hidden for every client). WSO: Lord Abbett only."""', 0),
+  ('(("he", not lord), ("wso", lord))', '(("he", False), ("wso", lord))', 0),
+  ('        if (prof.get("soi") or {}).get("layout") == "lord_abbett":      # hidden HE field must not be used\n'
+   '            externals.pop("HE", None)\n',
+   '        externals.pop("HE", None)      # HE is not used any more; an old saved path must not come back\n'
+   '        if (prof.get("soi") or {}).get("layout") == "lord_abbett":\n', 0),
+]
+# last value: 0 = replace, -1 = insert before, 1 = insert after
+if not (H / "wso.py").exists() or "p.is_file()" not in (H / "wso.py").read_text(encoding="utf-8"):
+    print("STOP - podmien najpierw wso.py na nowy")
+    sys.exit(1)
+plan = []
+for fn, edits in EDITS.items():
+    p = H / fn
+    src = p.read_text(encoding="utf-8")
+    if fn == "launcher.py" and '("he", not lord)' in src:
+        edits = V1
+    elif "wso_path" in src:
+        print("already patched -", fn)
+        continue
+    for old, new, how in edits:
+        if src.count(old) != 1:
+            print("STOP - %s: kotwica %d razy, nic nie zmieniono (matcher.py: czy byl patch_wso.py?):\n%s" % (fn, src.count(old), old))
+            sys.exit(1)
+        src = src.replace(old, new if how == 0 else new + old if how < 0 else old + new)
+    compile(src, fn, "exec")
+    plan.append((p, src))
+for p, src in plan:
+    b = ".bak22" if Path(str(p) + ".bak21").exists() else ".bak21"
+    shutil.copy(p, str(p) + b)
+    p.write_text(src, encoding="utf-8")
+    print("OK -", p.name, "(backup %s)" % (p.name + b))
