@@ -1,0 +1,30 @@
+"""Patch v2 28/12/2026 (matcher.py; dziala tez, gdy v1 juz byl): term loany Lorda - nazwa transzy i stawka z raportow WSO EIBC.
+Wymaga: patch_zcp_rates.py (juz odpalony) oraz plikow wso.py i NOWEGO zcp_rates.py w tym samym folderze.
+Pliki EIBC wrzuc do clients\\Lord Abbett\\WSO. Bez tego folderu wszystko dziala jak dotad. Inni klienci bez zmian.
+    python patch_wso.py          (backup matcher.py.bak20; mozna 2x)"""
+import shutil
+import sys
+from pathlib import Path
+
+H = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+p = H / "matcher.py"
+if not (H / "wso.py").exists() or "_soi_tokens" not in (H / "zcp_rates.py").read_text(encoding="utf-8"):
+    print("STOP - brakuje wso.py albo zcp_rates.py jest stary")
+    sys.exit(1)
+src = p.read_text(encoding="utf-8")
+if "soi=soi)" in src:
+    print("already patched")
+    sys.exit(0)
+old = "rv = zcp_rates.apply(rv, soi_names_, rate_tj, log)\n"
+new = ('rv = zcp_rates.apply(rv, soi_names_, rate_tj, log,\n'
+       '                                 wso_dir=Path(mappings_path).parent / "WSO" if mappings_path else None,\n'
+       '                                 style=lambda n: apply_name_style(n, "Debt", cfg), soi=soi)\n')
+v1 = '                                 style=lambda n: apply_name_style(n, "Debt", cfg))\n'
+if v1 in src:
+    old, new = v1, v1.replace("cfg))", "cfg), soi=soi)")
+if src.count(old) != 1:
+    print("STOP - najpierw patch_zcp_rates.py (kotwica %d razy), nic nie zmieniono" % src.count(old))
+    sys.exit(1)
+shutil.copy(p, str(p) + ".bak20")
+p.write_text(src.replace(old, new), encoding="utf-8")
+print("OK - matcher.py patched (backup %s.bak20)" % p.name)
