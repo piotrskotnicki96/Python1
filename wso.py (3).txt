@@ -1,0 +1,95 @@
+"""WSO EIBC reports (Lord Abbett term loans): tranche name and interest rate by LX ID. Put the EIBC files of ALL funds of the
+period into one folder (csv or xlsx) and pick it in the launcher (empty field = clients/Lord Abbett/WSO). Name = Issuer_Facility of any fund; rate = ContractIPF_AllInRate of the
+FIRST 'Term Funded' contract (earliest StartDateInRange) of this fund - agreed with the FS in 17 of 21 cases."""
+import csv
+import re
+from pathlib import Path
+
+import pandas as pd
+
+import tj_check as tj
+
+ID_COLS = ("primaryid", "lxid", "primaryidlxid", "loanxid", "cusip", "isin", "lin")
+
+
+def _h(v):
+    return re.sub(r"[^a-z0-9]", "", str(v or "").lower())
+
+
+def _table(f):
+    if f.suffix.lower() != ".csv":
+        return [["" if pd.isna(v) else str(v) for v in r] for r in pd.read_excel(f, header=None, dtype=str).values.tolist()]
+    raw = f.read_bytes()
+    try:
+        t = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        t = raw.decode("cp1252", "replace")
+    return list(csv.reader(t.splitlines()))
+
+
+def _rate(v):
+    s = str(v or "").strip().replace(",", "")
+    try:
+        x = float(s.rstrip("%"))
+    except ValueError:
+        return None
+    return x if s.endswith("%") or abs(x) > 1 else x * 100      # the report has fractions: 0.005 = 0.5%
+
+
+def loan_name(issuer, facility):
+    """'X Corp.' + 'Tranche B-1 Loan (First Lien)' -> 'X Corp. 1st Lien Tranche B-1 Term Loan'"""
+    n = re.sub(r",\s*(?=(?:LLC|L\.L\.C\.|LP|L\.P\.)(?:\W|$))", " ", issuer.replace("\u00e0", "a").replace("\u00c0", "A")).strip()
+    f = re.sub(r"\bRetired\b.*$", "", facility, flags=re.I)
+    lien = "1st Lien " if re.search(r"\((?:first|1st) lien\)", f, re.I) else "2nd Lien " if re.search(r"\((?:second|2nd) lien\)", f, re.I) else ""
+    f = re.sub(r"\([^)]*\)", " ", f)
+    f = re.sub(r"\b\d{1,2}/\d{1,2}/(?:\d{2,4}\b)?", " ", f)      # full dates before single years: 'Facility 02/13/2026'
+    f = re.sub(r"\b20\d\d\b", " ", f)
+    f = re.sub(r"\s+", " ", f).strip(" -")
+    f = re.sub(r"\bDelay Draw\b", "Delayed Draw", f, flags=re.I)
+    f = re.sub(r"\b(Term Loan(?: [A-Z](?:-?\d)?)?) Facility$", r"Facility \1", f)      # FS: 'Delayed Draw Facility Term Loan'
+    f = re.sub(r"\bFacility ([A-Z](?:-?\d)?)$", r"Facility Term Loan \1", f)
+    f = re.sub(r"\bTL\s?([A-D])\b", r"Term Loan \1", f)
+    f = re.sub(r"(?<!Term )\bLoans?\s*$", "Term Loan", f.strip(" -"))
+    f = re.sub(r"\bTerm Loans\b", "Term Loan", f)
+    if "term loan" not in f.lower():
+        f += " Term Loan"
+    return re.sub(r"\s+", " ", f"{n} {lien}{f}").strip()
+
+
+def load(folder, log=print):
+    """-> (names {LX ID: (name, WSO text)}, rates {(fund, LX ID): [rates by start date]})"""
+    names, rates, files = {}, {}, []
+    p = Path(folder)
+    if not p.exists():
+        log(f"  WSO: {p} not found - loan names and rates from WSO skipped")
+        return names, rates
+    for f in sorted(x for x in ([p] if p.is_file() else p.rglob("*")) if x.suffix.lower() in (".csv", ".xlsx") and not x.name.startswith("~$")):
+        try:
+            rows = _table(f)
+            i, col = next(((i, {_h(v): j for j, v in reversed(list(enumerate(r)))}) for i, r in enumerate(rows[:30])
+                           if {"contractipfallinrate", "contracttypedescription"} <= {_h(v) for v in r}), (None, None))
+            if col is None:
+                continue          # not an EIBC report (LPS, Trades to be settled ...)
+            ids = [col[c] for c in ID_COLS if c in col]
+            g = lambda r, c: r[col[c]].strip() if c in col and col[c] < len(r) else ""      # noqa: E731
+            m0 = re.match(r"\s*(\d{4})\b", f.name)
+            for r in rows[i + 1:]:
+                keys = {tj._aid(r[j]) for j in ids if j < len(r)} - {""}
+                if not keys:
+                    continue
+                iss, fac = g(r, "issuername"), g(r, "facilityname")
+                if not (iss and fac) and " - " in g(r, "issuerfacility"):
+                    iss, fac = g(r, "issuerfacility").split(" - ", 1)
+                if iss and fac:
+                    for k in keys:
+                        names.setdefault(k, (loan_name(iss, fac), f"{iss} - {fac}"))
+                m = re.match(r"\s*(\d{4})\b", g(r, "portfolioname")) or m0
+                v, d = _rate(g(r, "contractipfallinrate")), pd.to_datetime(g(r, "startdateinrange"), errors="coerce")
+                if m and v is not None and not pd.isna(d) and g(r, "contracttypedescription").lower() == "term funded":
+                    for k in keys:
+                        rates.setdefault((m.group(1), k), []).append((d, v))
+            files.append(f.name)
+        except Exception as e:  # noqa: BLE001 - one bad file must not stop the others
+            log(f"  WARNING: WSO file {f.name} not read ({e})")
+    log(f"WSO: {len(files)} EIBC file(s) in {p}: " + ", ".join(files[:15]) + f" | {len(names)} ID(s) with a name, {len(rates)} fund/ID pair(s) with a rate")
+    return names, {k: [x[1] for x in sorted(v, key=lambda t: t[0])] for k, v in rates.items()}
