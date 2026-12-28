@@ -1,0 +1,240 @@
+"""Lord Abbett 28/12/2026: Word jak w ich nocie. Jeden skrypt robi trzy rzeczy (mozna odpalic 2x):
+  1) word_builder.py  - nowe opcje ukladu, u innych klientow wylaczone (backup .bak25)
+  2) clients\\Lord Abbett\\profile.json - uklad Worda (backup .bak_word2)
+  3) clients\\Lord Abbett\\funds.xlsx   - nazwy, kolejnosc, waluta USD i przypis funduszu 7104 (backup .bak.xlsx)
+    python setup_lord_word.py          (w folderze z launcher.py; zamknij wczesniej funds.xlsx)"""
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+
+H = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+WB, CL = H / "word_builder.py", H / "clients" / "Lord Abbett"
+
+# ---------------------------------------------------------------- 1. word_builder.py
+HELPERS = '''def _runs(p, text, cfg, bold=False, size=None):
+    """One run, or two when superscript_marks is on and the text ends with * / ** / \\u00b9 (printed as superscript)."""
+    m = re.match(r"^(.*?)(\\*+|\\u00b9)$", str(text), re.S) if cfg.get("superscript_marks") else None
+    for i, t in enumerate((m.group(1), m.group(2).replace("\\u00b9", "1")) if m else (text,)):
+        r = p.add_run(t)             # python-docx turns "\\n" in the text into a line break (e.g. "Cost\\nUSD")
+        r.bold = bold
+        r.font.name = cfg["font"]
+        r.font.size = Pt(size or cfg["font_size"])
+        if i:
+            r.font.superscript = True
+        _scale(r, cfg)
+
+
+def _footnote(doc, mark, text, cfg, first):
+    p = _para(doc, "", cfg, size=cfg["footnote_size"], line=float(cfg["footnote_size"]) + 1.5, space_before=6 if first else 0)
+    small = dict(cfg, font_size=cfg["footnote_size"])
+    _runs(p, mark, small)
+    _runs(p, text, dict(small, superscript_marks=False))
+
+
+def plain_date(text):
+    """'31/07/2026' -> '31 July 2026'"""
+    m = re.fullmatch(r"(\\d{1,2})[/.-](\\d{1,2})[/.-](\\d{4})", str(text or "").strip())
+    return f"{int(m.group(1))} {_MONTHS[int(m.group(2)) - 1]} {m.group(3)}" if m else str(text or "")
+
+
+def _mark_rows(rows, g, cfg):
+    """Debt fund: common stock gets '*' and empty rate / date, then perpetuals are '-**' (no stock: '-*').
+    Returns (stock mark or None, perpetual mark or None)."""
+    def stock(r):
+        return r["type"] == "Equity" and str(r["maturity"] or "").strip() in ("", "-", "nan") and to_num(r["rate"]) in (None, 0)
+    typ = [str(x) for x in g["Type"]] if "Type" in g.columns else []
+    has = typ.count("Debt") > typ.count("Equity") and any(stock(r) for r in rows)
+    perp = "**" if has else "*"
+    has_p = False
+    for r in rows:
+        if has and stock(r):
+            r["name"], r["rate"], r["maturity"] = str(r["name"]) + "*", None, None
+        elif str(r["maturity"]).strip() == "-*":
+            r["maturity"], has_p = "-" + perp, True
+    return ("*" if has else None), (perp if has_p else None)
+
+
+'''
+E = [
+ # texts: superscript marks
+ ('''    r = p.add_run(text)             # python-docx turns "\\n" in the text into a line break (e.g. "Cost\\nUSD")
+    r.bold = bold
+    r.font.name = cfg["font"]
+    r.font.size = Pt(cfg["font_size"])
+    _scale(r, cfg)
+''', '''    _runs(p, text, cfg, bold)
+'''),
+ ('''    r = p.add_run(text)
+    r.bold = bold
+    r.font.name = cfg["font"]
+    r.font.size = Pt(size or cfg["font_size"])
+    _scale(r, cfg)
+    return p
+''', '''    _runs(p, text, cfg, bold, size)
+    return p
+'''),
+ ("def _para(container, text, cfg,", HELPERS + "def _para(container, text, cfg,"),
+ # table header: title in the bottom line, no rule above
+ ('''            _set_cell_border(hdr.cells[i], top=7, bottom=4)     # 0.9 pt above, 0.5 pt below (as in the report)
+''', '''            if cfg.get("header_top_rule", True):
+                _set_cell_border(hdr.cells[i], top=7, bottom=4)     # 0.9 pt above, 0.5 pt below (as in the report)
+            else:
+                _set_cell_border(hdr.cells[i], bottom=4)
+                hdr.cells[i].vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
+'''),
+ ('''            row.cells[j].vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
+''', '''            if cfg.get("numbers_on_first_line"):
+                row.cells[j].vertical_alignment = WD_ALIGN_VERTICAL.TOP
+            else:
+                row.cells[j].vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
+'''),
+ # page header spacing
+ ('''                  line=cfg["header_line_pt"], space_before=(11 if i == 1 else 0))
+''', '''                  line=cfg["header_line_pt"],
+                  space_before=(cfg["header_space_before_pt"][i] if cfg.get("header_space_before_pt") else 11 if i == 1 else 0),
+                  space_after=(cfg.get("header_space_after_pt") or 0) if i == 2 else 0)
+'''),
+ # fund map: footnote of a fund
+ ('''                     "order": order}
+''', '''                     "order": order, "note": None if _isna(r.get("Fund Note")) else str(r.get("Fund Note")).strip()}
+'''),
+ # fund name in the page header from page 2 on
+ ('''        lines_cont = [ln.format(**repl_c) for ln in cfg["header_lines"]]
+''', '''        lines_cont = [ln.format(**repl_c) for ln in cfg["header_lines"]]
+        fund_note = info.get(fid, {}).get("note") if cfg.get("fund_heading_in_header") else None
+        fund_title = fund_name + ("\\u00b9" if fund_note else "")
+        if cfg.get("fund_heading_in_header"):      # page 1: in the body under the intro; later pages: third header line
+            if k > 0:
+                lines_first = lines_cont + [fund_title]
+            lines_cont = lines_cont + [fund_name + cfg["continued_suffix"]]
+'''),
+ ('''        if cfg.get("fund_heading_in_body"):
+            _para(doc, fund_name, cfg, bold=True, space_after=12, keep_next=True)
+''', '''        if cfg.get("fund_heading_in_body") and not (cfg.get("fund_heading_in_header") and k > 0):
+            _para(doc, fund_title, cfg, bold=True, space_after=12, keep_next=True)
+        marks = [None, None]
+'''),
+ ('''"maturity": r.get("Maturity")}
+                    for _, r in s.iterrows()]
+            if not rows:
+                continue
+''', '''"maturity": r.get("Maturity"),
+                     "type": r.get("Type")}
+                    for _, r in s.iterrows()]
+            if not rows:
+                if cfg.get("no_rows_text"):
+                    _para(doc, cfg["no_rows_text"].format(period=plain_date(period), side=side.lower()), cfg,
+                          space_after=float(cfg.get("table_gap_pt", 1)))
+                continue
+            if cfg.get("stock_note"):
+                g_all = [{"type": x.get("Type"), "maturity": "" if _isna(x.get("Maturity")) else x.get("Maturity"),
+                          "rate": x.get("Coupon"), "name": ""} for _, x in g.iterrows()]
+                marks = _mark_rows(g_all, g, cfg)
+                if marks[0]:      # stock on the other side only: this side still uses '**' for perpetuals
+                    for r in rows:
+                        one = [r, {"type": "Equity", "maturity": "", "rate": None, "name": ""}]
+                        _mark_rows(one, g, cfg)
+'''),
+ ('''                          keep_together=not new_page, page_break=new_page)
+''', '''                          keep_together=not new_page and mode != "flow", page_break=new_page and mode != "flow")
+'''),
+]
+END = '    out_docx = Path(out_docx)\n    out_docx.parent.mkdir(parents=True, exist_ok=True)\n'
+NOTES = '''        if cfg.get("footnote_size"):
+            notes = [(marks[0], cfg.get("stock_note")), (marks[1], "Security is perpetual in nature and has no stated maturity date."),
+                     ("\\u00b9", fund_note)]
+            for n_, (mk, tx) in enumerate([x for x in notes if x[0] and x[1]]):
+                _footnote(doc, mk, (" " if mk != "**" else "") + tx, cfg, n_ == 0)
+        elif cfg.get("columns_layout") == "rate_maturity" and "Maturity" in g.columns \\
+                and any(str(x).strip() == "-*" for x in g["Maturity"]):
+            _para(doc, cfg.get("perpetual_note") or "* Security is perpetual in nature and has no stated maturity date.",
+                  cfg, space_before=6)
+
+'''
+src = WB.read_text(encoding="utf-8")
+new = None
+if "def _mark_rows(" in src:
+    print("already patched - word_builder.py")
+else:
+    new = re.sub(r'        if cfg\.get\("columns_layout"\) == "rate_maturity" and "Maturity" in g\.columns.*?space_before=6\)\n\n', "", src, flags=re.S)
+    for old, repl in E + [(END, NOTES + END)]:
+        if new.count(old) != 1:
+            print("STOP - word_builder.py: kotwica %d razy, nic nie zmieniono:\n%s" % (new.count(old), old[:200]))
+            sys.exit(1)
+        new = new.replace(old, repl)
+    compile(new, "word_builder.py", "exec")
+
+# ---------------------------------------------------------------- 2. profile.json
+OUT = {
+    "page_size": "Letter", "umbrella": "LORD ABBETT GLOBAL FUNDS I PLC", "statement_title": "SCHEDULE OF PORTFOLIO CHANGES",
+    "continued_suffix": " (Continued)", "header_lines": ["{umbrella}", "{statement_title}"], "header_lines_rule": False,
+    "fund_heading_in_body": True, "fund_heading_in_header": True,
+    "intro_text": "The following Statements of Changes in Composition of Portfolio reflect the aggregate purchases of a security "
+                  "exceeding one percent of the total value of purchases and aggregate disposals greater than one percent of the "
+                  "total sales for the period. At a minimum, the largest twenty purchases and twenty sales are presented.",
+    "purchases_title": "Purchases", "sales_title": "Sales", "total_label_below": 0, "columns_layout": "rate_maturity",
+    "col_nominal": "Nominal\nAmount", "col_purchases_amount": "Cost\n{ccy}", "col_sales_amount": "Proceeds\n{ccy}",
+    "col_widths_cm_5": [8.819, 1.482, 2.011, 2.011, 1.905],
+    "margins_cm": [2.655, 1.32, 3.034, 2.328], "header_distance_cm": 1.172, "footer_distance_cm": 0.508,
+    "header_space_before_pt": [0, 8.5, 10.5], "header_space_after_pt": 11.5,
+    "font_size": 9.5, "header_font_size": 9.5, "char_scale": 99, "line_pt": 11.5, "header_line_pt": 11.5,
+    "header_top_rule": False, "numbers_on_first_line": True, "superscript_marks": True, "footnote_size": 7.5,
+    "stock_note": "Security is Common Stock. The Nominal Amount represents Shares.",
+    "no_rows_text": "During the period ended {period} there were no {side}.",
+    "page_numbers": False, "sales_new_page": "flow", "table_gap_pt": 11.5, "rows_per_page": 57,
+}
+pp = CL / "profile.json"
+if not pp.exists():
+    print("STOP - nie ma", pp)
+    sys.exit(1)
+pr = json.loads(pp.read_text(encoding="utf-8"))
+if (pr.get("soi") or {}).get("layout") != "lord_abbett":
+    print("STOP - to nie jest profil Lord Abbett, nic nie zmieniono")
+    sys.exit(1)
+
+# ---------------------------------------------------------------- 3. funds.xlsx
+import pandas as pd      # noqa: E402
+
+ORDER = ["7100", "7101", "7102", "7104", "7105", "7106", "7098", "7099", "7096", "7095", "7493", "7494"]
+NAME = {"7095": "HIGH YIELD CORE FUND", "7096": "ULTRA SHORT BOND FUND", "7098": "GLOBAL HIGH YIELD FUND", "7099": "GLOBAL EQUITY FUND",
+        "7100": "SHORT DURATION INCOME FUND", "7101": "HIGH YIELD FUND", "7102": "GLOBAL MULTI-SECTOR BOND FUND",
+        "7104": "EMERGING MARKETS CORPORATE DEBT FUND", "7105": "MULTI-SECTOR INCOME FUND", "7106": "INNOVATION GROWTH FUND",
+        "7493": "SHORT DURATION HIGH YIELD FUND", "7494": "GLOBAL HEALTH CARE FUND"}
+fp = CL / "funds.xlsx"
+cols = ["Fund Id", "SOI Fund Name", "SOI Fund Name PY", "Base Currency", "Report Order", "Fund Note"]
+old = pd.read_excel(fp, dtype=str) if fp.exists() else pd.DataFrame(columns=cols)
+cols = list(old.columns) + [c for c in cols if c not in old.columns]
+rows = {}
+for r in old.to_dict("records"):
+    r = {k: (None if pd.isna(v) else v) for k, v in r.items()}
+    r["Fund Id"] = re.sub(r"\.0$", "", str(r.get("Fund Id") or "").strip())
+    rows[r["Fund Id"]] = r
+for n, fid in enumerate(ORDER, 1):
+    r = rows.setdefault(fid, {"Fund Id": fid})
+    r["SOI Fund Name"], r["Report Order"] = NAME[fid], str(n)
+    r["Base Currency"] = r.get("Base Currency") or "USD"
+    if fid == "7104" and (not fp.exists() or "Fund Note" not in old.columns):
+        r["Fund Note"] = "Fund liquidated on 13 February 2026."
+f = pd.DataFrame(list(rows.values()), columns=cols)
+
+# ---------------------------------------------------------------- zapis (dopiero gdy wszystko sie zgadza)
+try:
+    if fp.exists():
+        shutil.copy(fp, CL / "funds.bak.xlsx")
+    f.to_excel(fp, sheet_name="Funds", index=False)
+except PermissionError:
+    print("STOP - zamknij funds.xlsx w Excelu i odpal jeszcze raz, nic nie zmieniono")
+    sys.exit(1)
+print("OK - funds.xlsx, funduszy:", len(f))
+if new:
+    shutil.copy(WB, str(WB) + ".bak25")
+    WB.write_text(new, encoding="utf-8")
+    print("OK - word_builder.py (backup .bak25)")
+cur = {**(pr.get("output") or {}), **OUT}
+if cur != pr.get("output"):
+    shutil.copy(pp, str(pp) + ".bak_word2")
+    pr["output"] = cur
+    pp.write_text(json.dumps(pr, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("OK - profile.json (backup .bak_word2)")
