@@ -1,0 +1,53 @@
+"""Lord Abbett 28/12/2026: wpisuje uklad Worda (sekcja "output") do profile.json. Backup profile.json.bak_word; mozna 2x.
+Zmienia tylko profil Lorda, zadnych plikow .py.
+    python add_lord_word_layout.py "clients\\Lord Abbett\\profile.json"      """
+import json
+import shutil
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1] if len(sys.argv) > 1 else "clients/Lord Abbett/profile.json")
+OUT = {'page_size': 'Letter',
+ 'umbrella': 'LORD ABBETT GLOBAL FUNDS I PLC',
+ 'statement_title': 'SCHEDULE OF PORTFOLIO CHANGES',
+ 'continued_suffix': '',
+ 'header_lines': ['{umbrella}', '{statement_title}'],
+ 'header_lines_rule': False,
+ 'fund_heading_in_body': True,
+ 'intro_text': 'The following Statements of Changes in Composition of Portfolio reflect the aggregate purchases '
+               'of a security exceeding one percent of the total value of purchases and aggregate disposals '
+               'greater than one percent of the total sales for the period. At a minimum, the largest twenty '
+               'purchases and twenty sales are presented.',
+ 'purchases_title': 'Purchases',
+ 'sales_title': 'Sales',
+ 'total_label_below': 0,
+ 'columns_layout': 'rate_maturity',
+ 'col_nominal': 'Nominal\nAmount',
+ 'col_purchases_amount': 'Cost\n{ccy}',
+ 'col_sales_amount': 'Proceeds\n{ccy}',
+ 'footer_distance_cm': 0.508,
+ 'header_font_size': 10.0,
+ 'header_line_pt': 11.0,
+ 'page_numbers': False,
+ 'font_size': 9.5,
+ 'char_scale': 100,
+ 'sales_new_page': 'fit',
+ 'table_gap_pt': 12,
+ 'margins_cm': [4.5, 1.32, 2.13, 2.13]}
+if not p.exists():
+    print("STOP - nie ma pliku", p.resolve())
+    sys.exit(1)
+pr = json.loads(p.read_text(encoding="utf-8"))
+if (pr.get("soi") or {}).get("layout") != "lord_abbett":
+    print("STOP - to nie jest profil Lord Abbett, nic nie zmieniono")
+    sys.exit(1)
+old = pr.get("output") or {}
+new = {**old, **OUT}
+if new == old:
+    print("already updated")
+    sys.exit(0)
+print("bylo ustawien ukladu:", len(old), "| teraz:", len(new))
+pr["output"] = new
+shutil.copy(p, str(p) + ".bak_word")
+p.write_text(json.dumps(pr, indent=2, ensure_ascii=False), encoding="utf-8")
+print("OK - uklad Worda zapisany (backup %s.bak_word)" % p.name)
