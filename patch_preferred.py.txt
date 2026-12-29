@@ -1,0 +1,34 @@
+"""Patch 29/12/2026 (matcher.py), tylko Lord Abbett: preferred stock z kuponem w Bloombergu (np. Oracle 6.50% 15/01/2029)
+- kolumny BBG Coupon / BBG Maturity sa wypelnione, a nowy zcp_rates.py przenosi je do Interest Rate i Maturity.
+Wymaga NOWEGO zcp_rates.py. Vanguard i inni klienci: bez zmian.
+    python patch_preferred.py          (backup matcher.py.bak27; mozna 2x)"""
+import shutil
+import sys
+from pathlib import Path
+
+H = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+p = H / "matcher.py"
+if "PREFERRED:" not in (H / "zcp_rates.py").read_text(encoding="utf-8"):
+    print("STOP - podmien najpierw zcp_rates.py na nowy")
+    sys.exit(1)
+src = p.read_text(encoding="utf-8")
+if "_pfd" in src:
+    print("already patched")
+    sys.exit(0)
+A = '        cols[f"{short} Coupon"] = e_cpn if debt else None\n'
+B = '        cols[f"{short} Maturity"] = e_mat.strftime("%d/%m/%Y") if (debt and e_mat is not None) else None\n'
+if src.count(A + B) != 1:
+    print("STOP - kotwica %d razy, nic nie zmieniono" % src.count(A + B))
+    sys.exit(1)
+NEW = '''        # preferred stock with a coupon (Lord Abbett): Bloomberg rate / maturity are shown although the row is Equity
+        _pfd = (not debt and short == "BBG" and (cfg.get("soi") or {}).get("layout") == "lord_abbett" and rec is not None
+                and e_cpn is not None and float(e_cpn) > 0
+                and re.search(r"SECURITY_TYP2=Pref|MARKET_SECTOR_DES=Pfd", str(rec.get("_info")), re.I) is not None)
+''' + A.replace("if debt else", "if debt or _pfd else") + B.replace("(debt and", "((debt or _pfd) and") + '''        if _pfd and str((rec.get("_po") or {}).get("IS_PERPETUAL", "")).strip().upper() in ("Y", "YES", "TRUE", "1"):
+            cols[f"{short} Maturity"] = "PERP"
+'''
+src = src.replace(A + B, NEW)
+compile(src, "matcher.py", "exec")
+shutil.copy(p, str(p) + ".bak27")
+p.write_text(src, encoding="utf-8")
+print("OK - matcher.py patched (backup matcher.py.bak27)")
